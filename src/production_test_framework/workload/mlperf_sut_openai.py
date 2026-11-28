@@ -3,20 +3,23 @@
 
 """
 MLPerf LoadGen system under test (SUT) for an OpenAI-compatible server: each sample LoadGen
-issues is sent, as the dataset's token ids, to the server's /v1/completions, and the generated
-token ids go back to LoadGen.
+issues is sent to the server, and the generated token ids go back to LoadGen.
+
+With --token-column, a sample goes to /v1/completions as the dataset's token ids, as the
+benchmark's reference model expects them. With --chat-messages, it goes to /v1/chat/completions
+as the benchmark's prompt in messages, for the server to apply the served model's own template.
 
 Run in the MLPerf harness venv (mlcommons-loadgen, aiohttp, pandas), not the test's own, by
-``MlperfWorkload``. The generation settings are those of the llama3.1-8b reference SUT
-(language/llama3.1-8b/SUT_VLLM.py): greedy, at most 128 tokens. Offline sends every sample at
-once, at most --max-concurrency in flight; Server and SingleStream stream each response and
-report its first token to LoadGen, for TTFT and TPOT.
+``MlperfWorkload``, with the benchmark's generation settings in --generation. Offline sends every
+sample at once, at most --max-concurrency in flight; Server and SingleStream stream each response
+and report its first token to LoadGen, for TTFT and TPOT.
 """
 
 import argparse
 import array
 import asyncio
 import json
+import re
 import threading
 from pathlib import Path
 
@@ -31,7 +34,38 @@ SCENARIOS = {
     "SingleStream": lg.TestScenario.SingleStream,
 }
 
-GENERATION = {"temperature": 0.0, "top_p": 1.0, "top_k": 1, "seed": 42, "max_tokens": 128, "min_tokens": 1}
+#: gpt-oss-120b's system instructions, from inside its Harmony-formatted prompt.
+DEVELOPER = re.compile(r"<\|start\|>developer<\|message\|># Instructions\s*(.*?)<\|end\|>", re.S)
+
+
+def llama3_1_8b_messages(row) -> list[dict]:
+    return [{"role": "user", "content": row["instruction"]["llama"].format(input=row["input"])}]
+
+
+def llama2_70b_messages(row) -> list[dict]:
+    system = [{"role": "system", "content": row["system_prompt"]}] if row["system_prompt"] else []
+    return [*system, {"role": "user", "content": row["question"]}]
+
+
+def deepseek_r1_messages(row) -> list[dict]:
+    return [{"role": "user", "content": row["text_input"]}]
+
+
+def gpt_oss_120b_messages(row) -> list[dict]:
+    if "original_messages" in row:
+        return [{"role": message["role"], "content": message["content"]} for message in row["original_messages"]]
+    developer = DEVELOPER.search(row["text_input"])
+    system = [{"role": "system", "content": developer.group(1).strip()}] if developer else []
+    return [*system, {"role": "user", "content": row["prompt"]}]
+
+
+#: Each benchmark's prompt as chat messages, for a model other than its reference one.
+CHAT_MESSAGES = {
+    "llama3.1-8b": llama3_1_8b_messages,
+    "llama2-70b": llama2_70b_messages,
+    "deepseek-r1": deepseek_r1_messages,
+    "gpt-oss-120b": gpt_oss_120b_messages,
+}
 
 #: Kept in sut_stats.json, for the test to report why requests failed.
 MAX_RECORDED_ERRORS = 10
@@ -43,9 +77,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mode", choices=["performance", "accuracy"], default="performance")
     parser.add_argument("--api-server", required=True, help="base URL, e.g. http://localhost:8080")
     parser.add_argument("--model", required=True, help="the model name the server serves")
-    parser.add_argument("--dataset-path", required=True, help="the benchmark's JSON with a tok_input column")
-    parser.add_argument("--lg-model-name", default="llama3_1-8b", help="the benchmark's name in mlperf.conf")
-    parser.add_argument("--total-sample-count", type=int, default=13368)
+    parser.add_argument("--dataset-path", required=True, help="the benchmark's dataset: JSON, pickle or parquet")
+    prompts = parser.add_mutually_exclusive_group(required=True)
+    prompts.add_argument("--token-column", help="send this column's token ids to /v1/completions")
+    prompts.add_argument("--chat-messages", choices=sorted(CHAT_MESSAGES), help="send this benchmark's prompts as chat")
+    parser.add_argument("--generation", required=True, help="the generation settings, as a JSON object")
+    parser.add_argument("--lg-model-name", required=True, help="the benchmark's name in mlperf.conf")
     parser.add_argument("--user-conf", required=True)
     parser.add_argument("--output-log-dir", required=True)
     parser.add_argument("--max-concurrency", type=int, default=256, help="requests in flight at most")
@@ -67,10 +104,12 @@ def output_token_ids(choice: dict) -> list[int]:
 class OpenAiSut:
     """Sends LoadGen's samples to *url* from an event loop of its own, *max_concurrency* at a time."""
 
-    def __init__(self, args: argparse.Namespace, prompts: list[list[int]]):
-        self.url = args.api_server.rstrip("/") + "/v1/completions"
+    def __init__(self, args: argparse.Namespace, prompts: list):
+        self.chat = args.chat_messages is not None
+        self.url = args.api_server.rstrip("/") + ("/v1/chat/completions" if self.chat else "/v1/completions")
         self.model = args.model
         self.prompts = prompts
+        self.generation = json.loads(args.generation)
         self.stream = args.scenario != "Offline"
         self.timeout = aiohttp.ClientTimeout(total=args.request_timeout)
         self.max_concurrency = args.max_concurrency
@@ -104,15 +143,11 @@ class OpenAiSut:
         pass
 
     def _payload(self, index: int) -> dict:
-        return {
-            "model": self.model,
-            "prompt": self.prompts[index],
-            **GENERATION,
-            "stream": self.stream,
-            "logprobs": 0,
-            "return_tokens_as_token_ids": True,
-            "return_token_ids": True,
-        }
+        if self.chat:
+            prompt = {"messages": self.prompts[index]}
+        else:
+            prompt = {"prompt": self.prompts[index], "logprobs": 0, "return_tokens_as_token_ids": True}
+        return {"model": self.model, **prompt, **self.generation, "stream": self.stream, "return_token_ids": True}
 
     async def _query(self, sample_id: int, index: int) -> None:
         tokens: list[int] = []
@@ -155,10 +190,27 @@ def respond(callback, sample_id: int, tokens: list[int], n_tokens: int | None = 
     callback([lg.QuerySampleResponse(*args)])
 
 
+def read_dataset(path: str) -> pd.DataFrame:
+    """The benchmark's dataset, from MLCommons' JSON, pickle (gzipped or not) or parquet."""
+    if path.endswith(".json"):
+        return pd.read_json(path)
+    if path.endswith(".parquet"):
+        return pd.read_parquet(path)
+    return pd.read_pickle(path)
+
+
+def read_prompts(args: argparse.Namespace) -> list:
+    dataset = read_dataset(args.dataset_path).reset_index(drop=True)
+    if args.chat_messages:
+        messages = CHAT_MESSAGES[args.chat_messages]
+        return [messages(row) for _, row in dataset.iterrows()]
+    return [[int(token) for token in tokens] for tokens in dataset[args.token_column]]
+
+
 def main() -> None:
     args = parse_args()
-    prompts = pd.read_json(args.dataset_path)["tok_input"].tolist()
-    total = min(len(prompts), args.total_sample_count)
+    prompts = read_prompts(args)
+    total = len(prompts)
 
     settings = lg.TestSettings()
     settings.scenario = SCENARIOS[args.scenario]
@@ -173,6 +225,7 @@ def main() -> None:
     log_settings.enable_trace = False
 
     sut = OpenAiSut(args, prompts)
+    sut.stats["samples"] = total
     sut.start()
     qsl = lg.ConstructQSL(total, total, lambda _: None, lambda _: None)
     lg_sut = lg.ConstructSUT(sut.issue_queries, sut.flush_queries)

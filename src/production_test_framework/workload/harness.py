@@ -11,7 +11,7 @@ import json
 import os
 import shutil
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -112,9 +112,10 @@ class VenvHarness:
                 f"{tail(done.stderr or done.stdout)}"
             )
 
-    def _checkout(self, repo: str, directory: Path, ref: str, *, sparse: str | None = None) -> None:
-        """Clone *repo* blobless into *directory* if needed, limited to *sparse*, then detach at *ref*."""
+    def _checkout(self, repo: str, directory: Path, ref: str, *, sparse: str | Sequence[str] | None = None) -> None:
+        """Clone *repo* blobless into *directory* if needed, limited to the *sparse* paths, then detach at *ref*."""
         git = ["git", "-C", str(directory)]
+        paths = [sparse] if isinstance(sparse, str) else list(sparse or ())
         if not (directory / ".git").is_dir():
             shutil.rmtree(directory, ignore_errors=True)
             clone = [
@@ -123,11 +124,11 @@ class VenvHarness:
                 "--filter=blob:none",
                 "--no-checkout",
                 "--quiet",
-                *(["--sparse"] if sparse else []),
+                *(["--sparse"] if paths else []),
             ]
             self._run_step(f"clone {repo}", [*clone, repo, str(directory)])
-            if sparse:
-                self._run_step(f"limit {directory.name} to {sparse}", [*git, "sparse-checkout", "set", sparse])
+        if paths:
+            self._run_step(f"limit {directory.name} to {', '.join(paths)}", [*git, "sparse-checkout", "set", *paths])
 
         known = subprocess.run([*git, "cat-file", "-e", f"{ref}^{{commit}}"], capture_output=True)
         if known.returncode != 0:

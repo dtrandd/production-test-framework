@@ -5,15 +5,7 @@
 from typing import Any
 
 from ..agentx.power import PowerSummary
-from ..workload.mlperf_workload import (
-    BENCHMARK,
-    INFERENCE_REF,
-    LOADGEN_VERSION,
-    REFERENCE_DIR,
-    MlperfResult,
-    MlperfWorkload,
-    accuracy_problems,
-)
+from ..workload.mlperf_workload import INFERENCE_REF, LOADGEN_VERSION, MLPERF_ROUND, MlperfResult, MlperfWorkload
 from ..workload.workload import WorkloadResult
 from .environment import benchmark_option_rows, display_path
 from .formatting import format_cell, format_number
@@ -58,17 +50,25 @@ def report_mlperf_configuration(reporter, workload: MlperfWorkload, extra_rows: 
         title="Workload configuration -- MLPerf",
         left={2},
     )
-    harness = workload.harness
+    benchmark = workload.benchmark
+    official = (
+        f"yes: {workload.model} is the reference model"
+        if workload.official
+        else f"no: the reference model is {benchmark.reference_model}, so prompts go as chat"
+    )
     reporter.table(
         ["property", "value"],
         [
-            ["benchmark", BENCHMARK],
+            ["benchmark", f"{benchmark.name} (MLPerf Inference {MLPERF_ROUND})"],
+            ["model", workload.model],
+            ["MLPerf result", official],
             ["scenario", workload.scenario],
             ["mode", workload.mode],
             ["mlcommons/inference commit", INFERENCE_REF],
             ["LoadGen", LOADGEN_VERSION],
-            ["reference", REFERENCE_DIR],
-            ["dataset", display_path(harness.dataset_path)],
+            ["reference", benchmark.reference_dir],
+            ["dataset", display_path(workload.dataset_path)],
+            ["generation", ", ".join(f"{key}={value}" for key, value in workload.generation.items())],
             ["user.conf", "; ".join(workload.user_conf_lines) or "none -- mlperf.conf only"],
             *extra_rows,
         ],
@@ -77,7 +77,7 @@ def report_mlperf_configuration(reporter, workload: MlperfWorkload, extra_rows: 
     )
 
 
-def _report_tables(reporter, result: MlperfResult, check_accuracy: bool) -> None:
+def _report_tables(reporter, workload: MlperfWorkload, result: MlperfResult, check_accuracy: bool) -> None:
     rows = [
         ["result", result.validity or "-", ""],
         ["invalid reason", result.invalid_reason if result.validity == "INVALID" else "-", ""],
@@ -94,11 +94,12 @@ def _report_tables(reporter, result: MlperfResult, check_accuracy: bool) -> None
         reporter.note(f"Request failed: {message}")
     if result.mode == "accuracy":
         rows = [[key, format_number(value)] for key, value in result.accuracy.items()]
-        reporter.table(["score", "value"], rows, title="MLPerf accuracy (evaluation.py)", left={1})
+        title = f"MLPerf accuracy ({workload.benchmark.evaluation[0]})"
+        reporter.table(["score", "value"], rows, title=title, left={1})
         if result.accuracy_error:
             reporter.output(result.accuracy_error, title="MLPerf accuracy problem")
         elif check_accuracy:
-            for problem in accuracy_problems(result.accuracy):
+            for problem in workload.benchmark.accuracy_problems(result.accuracy):
                 reporter.note(f"Below MLCommons' accuracy target: {problem}")
 
 
@@ -113,7 +114,7 @@ def report_mlperf_result(
     match result.result:
         case MlperfResult() as mlperf:
             reporter.note(f"MLPerf artifacts: {display_path(mlperf.run_dir)}")
-            _report_tables(reporter, mlperf, check_accuracy)
+            _report_tables(reporter, workload, mlperf, check_accuracy)
             report_power(reporter, power)
             reporter.output(mlperf.summary, title="LoadGen summary (mlperf_log_summary.txt)")
         case str() as text:

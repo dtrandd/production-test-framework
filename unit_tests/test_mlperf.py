@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
 # Copyright (c) 2026 Delos Data, Inc.
 
+import importlib
 import json
 import subprocess
-from unittest.mock import patch
+import sys
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -14,15 +16,15 @@ from production_test_framework.reporting.report import Reporter
 from production_test_framework.ssh import CommandResult
 from production_test_framework.workload.harness import HarnessInstallError
 from production_test_framework.workload.mlperf_workload import (
-    ROUGE_TARGETS,
+    BENCHMARKS,
     SUT_SCRIPT,
     MlperfHarness,
     MlperfInstallError,
     MlperfResult,
     MlperfWorkload,
-    accuracy_problems,
     parse_detail_log,
-    parse_rouge,
+    parse_scores,
+    tokens_per_sample,
 )
 from production_test_framework.workload.workload import WorkloadResult, WorkloadStatus
 
@@ -36,7 +38,26 @@ DETAIL = {
     "early_stopping_met": True,
 }
 
-SUT_STATS = {"requests": 200, "errors": 2, "output_tokens": 25600, "error_messages": ["sample 7: Server disconnected"]}
+SUT_STATS = {
+    "requests": 200,
+    "errors": 2,
+    "output_tokens": 25600,
+    "samples": 13368,
+    "error_messages": ["sample 7: Server disconnected"],
+}
+
+#: Scores at MLCommons' reference values, which every target accepts.
+REFERENCE_SCORES = {
+    "llama3.1-8b": {"rouge1": 38.7792, "rouge2": 15.9075, "rougeL": 24.4957, "rougeLsum": 35.793, "gen_len": 8167644},
+    "llama2-70b": {"rouge1": 44.4312, "rouge2": 22.0352, "rougeL": 28.6162, "tokens_per_sample": 294.45},
+    "deepseek-r1": {"exact_match": 81.3582, "tokens_per_sample": 3886.2274},
+    "gpt-oss-120b": {"exact_match": 83.13, "tokens_per_sample": 9999},
+}
+
+
+def _write_accuracy_log(path, samples, repeat_first=False):
+    rows = [{"qsl_idx": i, "data": bytes(4 * len(tokens)).hex()} for i, tokens in enumerate(samples)]
+    path.write_text(json.dumps(rows + rows[:1] if repeat_first else rows), encoding="utf-8")
 
 
 def _write_detail(path, entries):
@@ -50,18 +71,23 @@ def harness(tmp_path):
     return MlperfHarness(root=tmp_path / "home")
 
 
-@pytest.fixture
-def workload(harness, tmp_path):
+def _workload(harness, tmp_path, benchmark="llama3.1-8b", model=None, mode="performance"):
     return MlperfWorkload(
         harness=harness,
+        benchmark=BENCHMARKS[benchmark],
         api_server="http://localhost:8080",
-        model="meta-llama/Llama-3.1-8B-Instruct",
+        model=model or BENCHMARKS[benchmark].reference_model,
         scenario="Server",
-        mode="performance",
+        mode=mode,
         run_dir=tmp_path / "run",
         sut_options={"max_concurrency": 256},
         loadgen_settings={"target_qps": 15},
     )
+
+
+@pytest.fixture
+def workload(harness, tmp_path):
+    return _workload(harness, tmp_path)
 
 
 @pytest.fixture
@@ -98,6 +124,37 @@ class TestMlperfHarness:
     def test_its_install_error_is_the_shared_one(self):
         assert issubclass(MlperfInstallError, HarnessInstallError)
 
+    def test_install_checks_out_every_reference_and_the_graders(self, harness):
+        with (
+            patch("production_test_framework.workload.harness.shutil.which", return_value="/usr/bin/uv"),
+            patch.object(MlperfHarness, "_checkout") as checkout,
+            patch.object(MlperfHarness, "_build_venv"),
+            patch.object(MlperfHarness, "_finish_install"),
+        ):
+            assert harness.install() is True
+        inference = checkout.call_args_list[0]
+        assert inference.kwargs["sparse"] == sorted(b.reference_dir for b in BENCHMARKS.values())
+        graders = [call.args[1] for call in checkout.call_args_list[1:]]
+        assert [path.name for path in graders] == ["LiveCodeBench", "prm800k"]
+
+    def test_an_existing_checkout_is_limited_to_every_sparse_path_again(self, harness, tmp_path):
+        clone = tmp_path / "inference"
+        (clone / ".git").mkdir(parents=True)
+        with (
+            patch.object(MlperfHarness, "_run_step") as step,
+            patch("production_test_framework.workload.harness.subprocess.run") as run,
+        ):
+            run.return_value = subprocess.CompletedProcess([], 0)
+            harness._checkout("repo", clone, "abc", sparse=["language/a", "language/b"])
+        argvs = [call.args[1] for call in step.call_args_list]
+        assert argvs[0][-4:] == ["sparse-checkout", "set", "language/a", "language/b"]
+        assert argvs[1][-3:] == ["--quiet", "--detach", "abc"]
+        assert not any("clone" in argv for argv in argvs)
+
+    def test_datasets_are_kept_under_their_storage_path(self, harness):
+        dataset = BENCHMARKS["gpt-oss-120b"].accuracy_dataset
+        assert harness.dataset_path(dataset) == harness.root / "datasets" / "gpt-oss_data/acc/acc_eval_ref.parquet"
+
 
 class TestMlperfWorkload:
     def test_command_runs_the_sut_from_the_harness_venv(self, workload):
@@ -106,11 +163,37 @@ class TestMlperfWorkload:
         assert SUT_SCRIPT.is_file()
         assert argv[argv.index("--scenario") + 1] == "Server"
         assert argv[argv.index("--max-concurrency") + 1] == "256"
+        assert argv[argv.index("--lg-model-name") + 1] == "llama3_1-8b"
+        assert json.loads(argv[argv.index("--generation") + 1])["max_tokens"] == 128
         assert (workload.run_dir / "benchmark_command.txt").read_text().strip() == " ".join(argv)
+
+    def test_the_reference_model_gets_the_dataset_token_ids(self, workload):
+        argv = workload.build_command()
+        assert workload.official
+        assert argv[argv.index("--token-column") + 1] == "tok_input"
+        assert "--chat-messages" not in argv
+
+    def test_another_model_gets_chat_messages_and_is_not_official(self, harness, tmp_path):
+        workload = _workload(harness, tmp_path, model="Qwen/Qwen3-8B")
+        argv = workload.build_command()
+        assert not workload.official
+        assert argv[argv.index("--chat-messages") + 1] == "llama3.1-8b"
+        assert "--token-column" not in argv
+
+    def test_accuracy_mode_uses_the_benchmark_accuracy_dataset_and_settings(self, harness, tmp_path):
+        workload = _workload(harness, tmp_path, benchmark="gpt-oss-120b", mode="accuracy")
+        argv = workload.build_command()
+        assert argv[argv.index("--dataset-path") + 1].endswith("acc/acc_eval_ref.parquet")
+        assert json.loads(argv[argv.index("--generation") + 1])["max_tokens"] == 32768
 
     def test_loadgen_settings_go_into_user_conf(self, workload):
         workload.build_command()
         assert (workload.run_dir / "user.conf").read_text() == "llama3_1-8b.Server.target_qps = 15\n"
+
+    def test_user_conf_uses_the_benchmark_loadgen_name(self, harness, tmp_path):
+        assert _workload(harness, tmp_path, benchmark="deepseek-r1").user_conf_lines == [
+            "deepseek-r1.Server.target_qps = 15"
+        ]
 
     def test_parse_reads_loadgen_logs_and_sut_stats(self, workload):
         workload.run_dir.mkdir(parents=True)
@@ -124,6 +207,44 @@ class TestMlperfWorkload:
     def test_parse_without_logs_fails(self, workload):
         with pytest.raises(RuntimeError, match="no readable logs"):
             workload.parse_output(CommandResult(0, "", ""))
+
+    def test_accuracy_runs_the_benchmark_evaluation_with_the_served_tokenizer(self, harness, tmp_path):
+        workload = _workload(harness, tmp_path, model="Qwen/Qwen3-8B", mode="accuracy")
+        workload.run_dir.mkdir(parents=True)
+        output = "{'rouge1': '30.1', 'rouge2': '10.0', 'rougeL': '20.0', 'rougeLsum': '28.0', 'gen_len': np.int64(5)}"
+        with patch.object(workload, "_venv_run", return_value=subprocess.CompletedProcess([], 0, output, "")) as run:
+            scores, error = workload._evaluate(13368)
+        argv = run.call_args.args[0]
+        assert argv[1] == "evaluation.py"
+        assert argv[argv.index("--model-name") + 1] == "Qwen/Qwen3-8B"
+        assert argv[argv.index("--total-sample-count") + 1] == "13368"
+        assert run.call_args.kwargs["cwd"] == harness.inference_dir / "language/llama3.1-8b"
+        assert (scores["rouge1"], error) == (30.1, "")
+
+    def test_an_evaluation_that_prints_no_score_has_failed(self, harness, tmp_path):
+        workload = _workload(harness, tmp_path, benchmark="deepseek-r1", mode="accuracy")
+        workload.run_dir.mkdir(parents=True)
+        crashed = subprocess.CompletedProcess([], 0, "", "Traceback ...\nTypeError: list indices")
+        with patch.object(workload, "_venv_run", return_value=crashed):
+            _, error = workload._evaluate(4388)
+        assert "eval_accuracy.py failed" in error and "TypeError" in error
+
+    def test_an_evaluation_tied_to_the_reference_tokenizer_does_not_score_other_models(self, harness, tmp_path):
+        workload = _workload(harness, tmp_path, benchmark="deepseek-r1", model="Qwen/Qwen3-32B", mode="accuracy")
+        with patch.object(workload, "_venv_run") as run:
+            scores, error = workload._evaluate(4388)
+        run.assert_not_called()
+        assert scores == {} and "cannot score Qwen/Qwen3-32B" in error
+
+    def test_tokens_per_sample_comes_from_the_log_when_not_printed(self, harness, tmp_path):
+        workload = _workload(harness, tmp_path, benchmark="gpt-oss-120b", mode="accuracy")
+        workload.run_dir.mkdir(parents=True)
+        _write_accuracy_log(workload.run_dir / "mlperf_log_accuracy.json", [[1, 2, 3], [4]])
+        printed = subprocess.CompletedProcess([], 0, "'exact_match': 83.130", "")
+        with patch.object(workload, "_venv_run", return_value=printed):
+            scores, error = workload._evaluate(4395)
+        assert scores == {"exact_match": 83.13, "tokens_per_sample": 2.0}
+        assert error == ""
 
     def test_a_failed_run_saves_its_log(self, workload):
         with patch(
@@ -143,16 +264,43 @@ class TestMlperfParsing:
             out.write(f":::MLLOG {json.dumps({'key': 'result_validity', 'value': 'VALID'})}\n")
         assert parse_detail_log(path) == {"result_validity": "VALID"}
 
-    def test_rouge_reads_numpy_values(self):
+    def test_scores_read_numpy_values(self):
         output = "{'rouge1': '38.79', 'rougeL': 24.5, 'gen_len': np.int64(8167644), 'gen_num': 13368}"
-        assert parse_rouge(output) == {"rouge1": 38.79, "rougeL": 24.5, "gen_len": 8167644.0, "gen_num": 13368.0}
+        assert parse_scores(output) == {"rouge1": 38.79, "rougeL": 24.5, "gen_len": 8167644.0, "gen_num": 13368.0}
 
-    def test_reference_scores_meet_the_targets(self):
-        assert accuracy_problems({**ROUGE_TARGETS, "gen_len": 8167644}) == []
+    def test_scores_read_the_reasoning_evaluations(self):
+        output = "Results\n{'exact_match': 81.4, 'tokens_per_sample': 3880.5, 'num-samples': 4388}"
+        assert parse_scores(output) == {"exact_match": 81.4, "tokens_per_sample": 3880.5}
+
+    @pytest.mark.parametrize("name", sorted(BENCHMARKS))
+    def test_reference_scores_meet_the_targets(self, name):
+        assert BENCHMARKS[name].accuracy_problems(REFERENCE_SCORES[name]) == []
 
     def test_low_scores_and_length_are_named(self):
-        problems = accuracy_problems({**ROUGE_TARGETS, "rouge1": 30.0, "gen_len": 1})
+        scores = {**REFERENCE_SCORES["llama3.1-8b"], "rouge1": 30.0, "gen_len": 1}
+        problems = BENCHMARKS["llama3.1-8b"].accuracy_problems(scores)
         assert [problem.split()[0] for problem in problems] == ["rouge1", "gen_len"]
+
+    def test_too_many_tokens_per_sample_is_named(self):
+        scores = {**REFERENCE_SCORES["gpt-oss-120b"], "tokens_per_sample": 12000}
+        assert BENCHMARKS["gpt-oss-120b"].accuracy_problems(scores) == ["tokens_per_sample 12000 > 10998.9"]
+
+    def test_a_missing_score_is_named(self):
+        assert BENCHMARKS["deepseek-r1"].accuracy_problems({}) == [
+            "exact_match was not reported",
+            "tokens_per_sample was not reported",
+        ]
+
+    def test_tokens_per_sample_counts_each_sample_once(self, tmp_path):
+        path = tmp_path / "accuracy.json"
+        _write_accuracy_log(path, [[1, 2], [3, 4, 5, 6]], repeat_first=True)
+        assert tokens_per_sample(path) == 3.0
+
+    @pytest.mark.parametrize("name", sorted(BENCHMARKS))
+    def test_every_benchmark_context_holds_its_minimum(self, name):
+        benchmark = BENCHMARKS[name]
+        assert benchmark.max_model_len >= benchmark.min_context_tokens
+        assert benchmark.generation_for("accuracy")["max_tokens"] < benchmark.min_context_tokens
 
     def test_invalid_reason_names_the_checks_not_met(self, tmp_path):
         result = MlperfResult(tmp_path, "performance", {"result_min_duration_met": False}, "", {})
@@ -166,7 +314,14 @@ class TestReportMlperf:
         html = _rendered(report)
         assert "--max-concurrency 256" in html
         assert "llama3_1-8b.Server.target_qps = 15" in html
+        assert "llama3.1-8b (MLPerf Inference v6.1)" in html
+        assert "yes: meta-llama/Llama-3.1-8B-Instruct is the reference model" in html
         assert "fornax" in html
+
+    def test_configuration_says_another_model_is_not_an_mlperf_result(self, report, harness, tmp_path):
+        report.start_test("t.py::a")
+        report_mlperf.report_mlperf_configuration(report, _workload(harness, tmp_path, model="Qwen/Qwen3-8B"), [])
+        assert "no: the reference model is meta-llama/Llama-3.1-8B-Instruct" in _rendered(report)
 
     def test_result_shows_latencies_in_ms_failed_requests_and_power(self, report, workload, tmp_path):
         result = MlperfResult(tmp_path, "performance", DETAIL, "summary text", SUT_STATS)
@@ -191,3 +346,36 @@ class TestReportMlperf:
         html = _rendered(report)
         assert "Workload output -- MLPerf (error)" in html
         assert "LoadGen crashed" in html
+
+
+@pytest.fixture
+def sut():
+    """mlperf_sut_openai, imported with stand-ins for the modules only the harness venv has."""
+    name = "production_test_framework.workload.mlperf_sut_openai"
+    stand_ins = {module: MagicMock() for module in ("mlperf_loadgen", "aiohttp", "numpy", "pandas")}
+    with patch.dict(sys.modules, stand_ins):
+        sys.modules.pop(name, None)
+        yield importlib.import_module(name)
+    sys.modules.pop(name, None)
+
+
+class TestSutChatMessages:
+    def test_every_benchmark_has_chat_messages(self, sut):
+        assert sorted(sut.CHAT_MESSAGES) == sorted(BENCHMARKS)
+
+    def test_llama3_1_8b_fills_its_instruction(self, sut):
+        row = {"instruction": {"llama": "Summarize:\n{input}"}, "input": "an article"}
+        assert sut.llama3_1_8b_messages(row) == [{"role": "user", "content": "Summarize:\nan article"}]
+
+    def test_llama2_70b_keeps_its_system_prompt_when_it_has_one(self, sut):
+        assert sut.llama2_70b_messages({"system_prompt": "", "question": "q"}) == [{"role": "user", "content": "q"}]
+        assert sut.llama2_70b_messages({"system_prompt": "s", "question": "q"})[0] == {"role": "system", "content": "s"}
+
+    def test_gpt_oss_takes_its_instructions_out_of_the_harmony_prompt(self, sut):
+        harmony = "<|start|>developer<|message|># Instructions\n\nSummarize papers.<|end|><|start|>user<|message|>x"
+        messages = sut.gpt_oss_120b_messages({"text_input": harmony, "prompt": "a paper"})
+        assert messages == [{"role": "system", "content": "Summarize papers."}, {"role": "user", "content": "a paper"}]
+
+    def test_gpt_oss_accuracy_rows_keep_their_original_messages(self, sut):
+        row = {"original_messages": [{"role": "user", "content": "solve", "extra": 1}], "text_input": "x"}
+        assert sut.gpt_oss_120b_messages(row) == [{"role": "user", "content": "solve"}]
