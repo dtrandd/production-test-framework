@@ -91,6 +91,20 @@ class TestWorkers:
         assert workers[0].local_url == "http://localhost:8100"
 
 
+class TestContainerEnv:
+    @pytest.mark.parametrize(
+        ("vendor", "name", "env"),
+        [
+            (server.AMD, "AMD Radeon AI PRO R9700", {"HSA_ENABLE_IPC_MODE_LEGACY": "0"}),
+            (server.AMD, "AMD Instinct MI300X", {}),
+            (server.NVIDIA, "NVIDIA H100 80GB HBM3", {}),
+        ],
+    )
+    def test_only_radeon_needs_legacy_ipc_off(self, vendor, name, env):
+        gpus = server.HostGpus(vendor, (server.Gpu(0, name, 1 << 30),))
+        assert gpus.container_env == env
+
+
 class TestPrerequisites:
     def test_no_driver(self):
         with pytest.raises(VllmError, match="No GPU driver found on this host"):

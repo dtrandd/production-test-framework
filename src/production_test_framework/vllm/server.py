@@ -154,6 +154,14 @@ class HostGpus:
         """The first GPU's name, as its vendor's tool prints it."""
         return self.gpus[0].name
 
+    @property
+    def container_env(self) -> dict[str, str]:
+        """The environment a vLLM container needs on these GPUs, beyond what its image sets."""
+        if self.vendor is AMD and any("radeon" in gpu.name.lower() for gpu in self.gpus):
+            # The ROCm images set HSA_ENABLE_IPC_MODE_LEGACY=1, with which RCCL fails at TP > 1 on Radeon.
+            return {"HSA_ENABLE_IPC_MODE_LEGACY": "0"}
+        return {}
+
 
 @dataclass(frozen=True)
 class VllmWorker:
