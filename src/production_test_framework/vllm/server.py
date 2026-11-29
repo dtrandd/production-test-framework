@@ -80,6 +80,9 @@ ROUTER_IMAGE = "vllm/vllm-router:v0.1.17"
 #: workers rather than the routing and every failed request counts.
 ROUTER_POLICY = "round_robin"
 ROUTER_REQUEST_TIMEOUT = 7200
+#: The router's open files: each request holds its client's socket and one to a prefill and a decode
+#: worker, and it keeps docker's soft limit of 1024, which a few hundred in flight run out of.
+ROUTER_OPEN_FILES = 65536
 
 NVIDIA_HINT = (
     "Check on the target that: nvidia-smi lists the GPUs (the NVIDIA driver is installed and loaded); "
@@ -570,7 +573,8 @@ class VllmDeployment:
                 "--disable-retries",
                 "--disable-circuit-breaker",
             ]  # fmt: skip
-            self._run_container(router, ["--network", "host"], self.router_image, command)
+            flags = ["--network", "host", "--ulimit", f"nofile={ROUTER_OPEN_FILES}:{ROUTER_OPEN_FILES}"]
+            self._run_container(router, flags, self.router_image, command)
             self._wait_until_serving(router, self.url)
 
     def worker_logs(self) -> list[str]:
