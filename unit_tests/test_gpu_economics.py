@@ -292,7 +292,12 @@ SCORED = {
 class TestAgentxEconomicsReport:
     def test_x_values_use_the_percentile(self):
         _, x = report_agentx.agentx_economics(SCORED, resolve_economics(None, None))
-        assert x == {"e2e-normalized-interactivity": 18.0, "interactivity": 21.0, "e2e": 40.9, "ttft": 3.3}
+        assert x == {
+            "e2e-normalized-interactivity": 18.0,
+            "interactivity": 21.0,
+            "e2e": pytest.approx(40900.0),
+            "ttft": pytest.approx(3300.0),
+        }
 
     def test_input_rows_say_what_is_not_configured(self):
         rows = report_agentx.agentx_economics_input_rows(resolve_economics("unknown", None))

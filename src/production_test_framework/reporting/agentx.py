@@ -353,7 +353,7 @@ def agentx_economics(
     y = economics_metrics(
         per_gpu.get("total_tput_tps"), per_gpu.get("input_tput_tps"), per_gpu.get("output_tput_tps"), inputs
     )
-    latency = _get(scored, "request_metrics", "latency") or {}
+    latency = latency_in_ms(_get(scored, "request_metrics", "latency") or {})
     x = {key: _get(latency, family, percentile) for key, _, _, family in X_AXIS_METRICS}
     return y, x
 

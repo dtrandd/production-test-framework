@@ -225,6 +225,7 @@ class TestDeployment:
         assert command[command.index("--port") + 1] == "8080"
         assert command[command.index("--policy") + 1] == "round_robin"
         assert "--disable-retries" in command and "--disable-circuit-breaker" in command
+        assert router[router.index("--ulimit") + 1] == f"nofile={server.ROUTER_OPEN_FILES}:{server.ROUTER_OPEN_FILES}"
         assert len(deployment.worker_containers) == 2 and deployment.containers[-1].startswith("agentx-router-")
 
     def test_hf_token_goes_on_stdin(self, tmp_path):

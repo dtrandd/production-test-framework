@@ -76,8 +76,11 @@ NIXL_SIDE_CHANNEL_BASE_PORT = 5600
 KV_CONNECTORS = {"nixl": "NixlConnector"}
 
 ROUTER_IMAGE = "vllm/vllm-router:v0.1.17"
+#: Workers in each pool taken in turn, and no retries or circuit breaking, so a run measures the
+#: workers rather than the routing and every failed request counts.
 ROUTER_POLICY = "round_robin"
 ROUTER_REQUEST_TIMEOUT = 7200
+#: Each request holds three sockets; docker's soft limit of 1024 runs out at a few hundred in flight.
 ROUTER_OPEN_FILES = 65536
 
 NVIDIA_HINT = (
@@ -124,6 +127,7 @@ class GpuVendor:
 NVIDIA = GpuVendor("NVIDIA", "nvidia-smi", VLLM_IMAGE, NVIDIA_HINT)
 AMD = GpuVendor("AMD", "amd-smi", ROCM_VLLM_IMAGE, AMD_HINT)
 
+#: In the order tried: a host can have a vendor's tool without its GPUs, so the first that lists GPUs wins.
 GPU_VENDORS = (NVIDIA, AMD)
 
 
@@ -402,7 +406,8 @@ def check_model_fits(
     Raise :class:`VllmError` when *model* cannot run on *host* with *args*: the RoPE override in
     *configured_args* (the flags as written in *source*) does not suit it or leaves it short of
     *min_context*, its download does not fit *cache*'s disk, or a worker's GPUs cannot hold its
-    weights and the KV cache of one ``max_model_len`` request. Returns a line saying what fits.
+    weights and the KV cache of one ``max_model_len`` request. Returns a line saying what fits;
+    a model whose size cannot be found out is not checked.
     """
     footprint = model_footprint(model, cache, token=hf_token, host=host)
     if footprint is None:
@@ -444,6 +449,7 @@ def gpu_flags(vendor: GpuVendor, gpus: tuple[int, ...]) -> list[str]:
             "--device", "/dev/dri",
             "--group-add", "video",
             "--security-opt", "seccomp=unconfined",
+            # ROCm IPC fails (hipIpcGetMemHandle) between containers whose pids collide, so share the host's.
             "--pid", "host",
             "--env", f"HIP_VISIBLE_DEVICES={devices}",
         ]  # fmt: skip
@@ -544,6 +550,7 @@ class VllmDeployment:
                 flags += ["--env", f"VLLM_NIXL_SIDE_CHANNEL_PORT={worker.side_channel_port}"]
             name = unique_container_name(self.name if worker.role == "server" else f"{self.name}-{worker.role}")
             self.worker_containers.append(name)
+            # mosaic-vllm's own entrypoint, made explicit for images without it, such as ROCm's.
             flags += ["--entrypoint", "/bin/bash"]
             self._run_container(name, flags, self.image, ["-c", shlex.join(argv)])
         for name, worker in zip(self.worker_containers, self.workers, strict=True):

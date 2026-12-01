@@ -436,8 +436,8 @@ ECONOMICS_METRICS = (
 X_AXIS_METRICS = (
     ("e2e-normalized-interactivity", "E2E Normalized Interactivity", "tok/s/user", "e2e_norm_intvty"),
     ("interactivity", "Interactivity", "tok/s/user", "intvty"),
-    ("e2e", "E2E Latency", "s", "e2el"),
-    ("ttft", "TTFT", "s", "ttft"),
+    ("e2e", "E2E Latency", "ms", "e2el"),
+    ("ttft", "TTFT", "ms", "ttft"),
 )
 
 

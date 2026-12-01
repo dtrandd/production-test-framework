@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
 # Copyright (c) 2026 Delos Data, Inc.
 
+import argparse
+import asyncio
+import hashlib
 import importlib
 import json
 import subprocess
@@ -8,6 +11,7 @@ import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 
 from production_test_framework.agentx.power import PowerSummary
 from production_test_framework.reporting import mlperf as report_mlperf
@@ -18,6 +22,7 @@ from production_test_framework.workload.harness import HarnessInstallError
 from production_test_framework.workload.mlperf_workload import (
     BENCHMARKS,
     SUT_SCRIPT,
+    DatasetFile,
     MlperfHarness,
     MlperfInstallError,
     MlperfResult,
@@ -149,6 +154,33 @@ class TestMlperfHarness:
         assert argvs[0][-4:] == ["sparse-checkout", "set", "language/a", "language/b"]
         assert argvs[1][-3:] == ["--quiet", "--detach", "abc"]
         assert not any("clone" in argv for argv in argvs)
+
+    @staticmethod
+    def _download(harness, dataset, chunks=(b"abc",), error=None):
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.iter_content.return_value = list(chunks)
+        get = MagicMock(side_effect=error) if error else MagicMock(return_value=response)
+        with patch("production_test_framework.workload.mlperf_workload.requests.get", get):
+            return harness.download_dataset(dataset)
+
+    def test_a_download_with_its_md5_is_kept_and_not_repeated(self, harness):
+        dataset = DatasetFile("bench/data.pkl", hashlib.md5(b"abc").hexdigest())
+        assert self._download(harness, dataset) is True
+        assert harness.dataset_path(dataset).read_bytes() == b"abc"
+        assert self._download(harness, dataset) is False
+
+    def test_a_download_with_the_wrong_md5_is_removed(self, harness):
+        dataset = DatasetFile("bench/data.pkl", "0" * 32)
+        with pytest.raises(MlperfInstallError, match="md5"):
+            self._download(harness, dataset)
+        assert list(harness.dataset_path(dataset).parent.iterdir()) == []
+
+    def test_a_failed_download_leaves_no_partial_file(self, harness):
+        dataset = DatasetFile("bench/data.pkl", "0" * 32)
+        with pytest.raises(MlperfInstallError, match="could not download"):
+            self._download(harness, dataset, error=requests.ConnectionError("refused"))
+        assert list(harness.dataset_path(dataset).parent.iterdir()) == []
 
     def test_datasets_are_kept_under_their_storage_path(self, harness):
         dataset = BENCHMARKS["gpt-oss-120b"].accuracy_dataset
@@ -309,13 +341,13 @@ class TestMlperfParsing:
 class TestReportMlperf:
     def test_configuration_shows_the_flags_and_user_conf(self, report, workload):
         report.start_test("t.py::a")
-        report_mlperf.report_mlperf_configuration(report, workload, [["profile", "fornax"]])
+        report_mlperf.report_mlperf_configuration(report, workload, [["profile", "example-host"]])
         html = _rendered(report)
         assert "--max-concurrency 256" in html
         assert "llama3_1-8b.Server.target_qps = 15" in html
         assert "llama3.1-8b (MLPerf Inference v6.1)" in html
         assert "yes: meta-llama/Llama-3.1-8B-Instruct is the reference model" in html
-        assert "fornax" in html
+        assert "example-host" in html
 
     def test_configuration_says_another_model_is_not_an_mlperf_result(self, report, harness, tmp_path):
         report.start_test("t.py::a")
@@ -378,3 +410,90 @@ class TestSutChatMessages:
     def test_gpt_oss_accuracy_rows_keep_their_original_messages(self, sut):
         row = {"original_messages": [{"role": "user", "content": "solve", "extra": 1}], "text_input": "x"}
         assert sut.gpt_oss_120b_messages(row) == [{"role": "user", "content": "solve"}]
+
+
+class _Response:
+    """An aiohttp response stand-in: a JSON body, or the lines of a streamed one."""
+
+    def __init__(self, status=200, body=None, lines=()):
+        self.status = status
+        self._body = body
+        self._lines = lines
+
+    async def json(self):
+        return self._body
+
+    async def text(self):
+        return "server error"
+
+    @property
+    def content(self):
+        async def lines():
+            for line in self._lines:
+                yield line.encode()
+
+        return lines()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+def _streamed(*token_ids):
+    return [f"data: {json.dumps({'choices': [{'token_ids': [token]}]})}\n" for token in token_ids] + ["data: [DONE]\n"]
+
+
+class TestSutQueries:
+    @staticmethod
+    def _query(sut, response, scenario="Offline"):
+        args = argparse.Namespace(
+            chat_messages=None,
+            api_server="http://localhost:8080",
+            model="m",
+            generation="{}",
+            scenario=scenario,
+            request_timeout=60.0,
+            max_concurrency=1,
+        )
+        openai_sut = sut.OpenAiSut(args, prompts=[[1, 2, 3]])
+        openai_sut.loop.close()
+        openai_sut.session = MagicMock()
+        openai_sut.session.post.return_value = response
+        calls = []
+
+        async def run():
+            openai_sut.slots = asyncio.Semaphore(1)
+            await openai_sut._query(7, 0)
+
+        with patch.object(sut, "respond", lambda callback, *rest, **kw: calls.append((callback, *rest, kw))):
+            asyncio.run(run())
+        return openai_sut, calls
+
+    def test_output_token_ids_prefers_token_ids_then_logprobs(self, sut):
+        assert sut.output_token_ids({"token_ids": [5, 6]}) == [5, 6]
+        assert sut.output_token_ids({"logprobs": {"tokens": ["token_id:9", "token_id:10"]}}) == [9, 10]
+        assert sut.output_token_ids({}) == []
+
+    def test_offline_answers_with_every_token(self, sut):
+        openai_sut, calls = self._query(sut, _Response(body={"choices": [{"token_ids": [4, 5, 6]}]}))
+        assert calls == [(sut.lg.QuerySamplesComplete, 7, [4, 5, 6], {"n_tokens": 3})]
+        assert openai_sut.stats == {"requests": 1, "errors": 0, "output_tokens": 3, "error_messages": []}
+
+    def test_streaming_reports_the_first_token_once(self, sut):
+        _, calls = self._query(sut, _Response(lines=_streamed(4, 5, 6)), scenario="Server")
+        assert calls == [
+            (sut.lg.FirstTokenComplete, 7, [4], {}),
+            (sut.lg.QuerySamplesComplete, 7, [4, 5, 6], {"n_tokens": 3}),
+        ]
+
+    def test_a_failed_request_is_counted_and_still_answered(self, sut):
+        openai_sut, calls = self._query(sut, _Response(status=500), scenario="Server")
+        assert calls == [(sut.lg.FirstTokenComplete, 7, [], {}), (sut.lg.QuerySamplesComplete, 7, [], {"n_tokens": 0})]
+        assert openai_sut.stats["errors"] == 1
+        assert openai_sut.stats["error_messages"] == ["sample 0: RuntimeError: HTTP 500: server error"]
+
+    def test_a_response_without_tokens_is_an_error(self, sut):
+        openai_sut, _ = self._query(sut, _Response(body={"choices": [{"token_ids": []}]}))
+        assert openai_sut.stats["error_messages"] == ["sample 0: RuntimeError: the server returned no token ids"]

@@ -312,6 +312,7 @@ def rope_override_problem(
                     "original_max_position_embeddings": native,
                     "rope_theta": config.get("rope_theta", 10000),
                 },
+                # vLLM 0.32+ takes YaRN's stretched length from here, not from factor.
                 "max_position_embeddings": max_model_len,
             },
         }

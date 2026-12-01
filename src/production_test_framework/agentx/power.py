@@ -25,6 +25,7 @@ __all__ = [
     "PowerSampler",
     "PowerSummary",
     "SudoRequired",
+    "amd_power_limits",
     "gpu_power_watts",
     "server_power_watts",
 ]
@@ -56,10 +57,15 @@ def _argv(command: tuple[str, ...], host: Host | None) -> list[str]:
     return host.argv(command) if host else list(command)
 
 
-def gpu_power_watts(host: Host | None = None, vendor: GpuVendor = NVIDIA) -> list[tuple[float, float | None]]:
-    """``(draw, limit)`` watts for each of *vendor*'s GPUs on *host*, else this machine; limit None if unknown."""
+def gpu_power_watts(
+    host: Host | None = None, vendor: GpuVendor = NVIDIA, amd_limits: dict[int, float | None] | None = None
+) -> list[tuple[float, float | None]]:
+    """
+    ``(draw, limit)`` watts for each of *vendor*'s GPUs on *host*, else this machine; limit None if
+    unknown. *amd_limits*, from :func:`amd_power_limits`, saves reading AMD's static caps again.
+    """
     if vendor is AMD:
-        return _amd_power_watts(host)
+        return _amd_power_watts(host, amd_limits)
     command = shlex.join(GPU_POWER_COMMAND)
     result = run_command(_argv(GPU_POWER_COMMAND, host), timeout=15)
     if not result.success:
@@ -88,19 +94,32 @@ def _amd_json(command: tuple[str, ...], host: Host | None) -> dict[int, dict]:
     return {entry["gpu"]: entry for entry in entries if "gpu" in entry}
 
 
-def _amd_power_watts(host: Host | None) -> list[tuple[float, float | None]]:
+def _first_number(*values) -> float | None:
+    """The first of *values* amd-smi reports as a number, skipping N/A."""
+    return next((number for value in values if (number := amd_smi_number(value)) is not None), None)
+
+
+def amd_power_limits(host: Host | None = None) -> dict[int, float | None]:
+    """Each AMD GPU's power cap in watts, by index, from amd-smi; None where it reports none."""
+    caps = {}
+    for index, entry in _amd_json(AMD_GPU_LIMIT_COMMAND, host).items():
+        limit = entry.get("limit") or {}
+        ppt0 = limit.get("ppt0") or {}
+        caps[index] = _first_number(ppt0.get("socket_power_limit"), limit.get("max_power"), limit.get("power_cap"))
+    return caps
+
+
+def _amd_power_watts(host: Host | None, limits: dict[int, float | None] | None) -> list[tuple[float, float | None]]:
     """Each AMD GPU's socket power, and its power cap, from amd-smi."""
     power = _amd_json(AMD_GPU_POWER_COMMAND, host)
-    limits = _amd_json(AMD_GPU_LIMIT_COMMAND, host)
+    if limits is None:
+        limits = amd_power_limits(host)
     readings = []
     for index, entry in sorted(power.items()):
         reading = entry.get("power") or {}
-        draw = amd_smi_number(reading.get("socket_power") or reading.get("average_socket_power"))
-        if draw is None:
-            continue
-        limit = (limits.get(index) or {}).get("limit") or {}
-        cap = (limit.get("ppt0") or {}).get("socket_power_limit") or limit.get("max_power") or limit.get("power_cap")
-        readings.append((draw, amd_smi_number(cap)))
+        draw = _first_number(reading.get("socket_power"), reading.get("average_socket_power"))
+        if draw is not None:
+            readings.append((draw, limits.get(index)))
     if not readings:
         raise PowerReadingUnavailable(shlex.join(AMD_GPU_POWER_COMMAND), "reported no GPU power")
     return readings
@@ -164,11 +183,15 @@ class PowerSampler:
         self._wall: list[float] = []
         self._samples = 0
         self._errors: dict[str, str] = {}
+        self._amd_limits: dict[int, float | None] | None = None
 
     def _sample(self) -> None:
         self._samples += 1
         try:
-            readings = gpu_power_watts(self._host, self._vendor)
+            # The caps are static: read them once, not every interval.
+            if self._vendor is AMD and self._amd_limits is None:
+                self._amd_limits = amd_power_limits(self._host)
+            readings = gpu_power_watts(self._host, self._vendor, self._amd_limits)
             self._gpu_count = len(readings)
             self._gpu.append(statistics.mean(draw for draw, _ in readings))
             self._limits = [limit for _, limit in readings if limit is not None]

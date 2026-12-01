@@ -160,6 +160,25 @@ class TestWorkload:
         with pytest.raises(TypeError, match="abstract"):
             Workload()
 
+    @pytest.mark.parametrize(
+        ("status", "stopped"),
+        [(WorkloadStatus.RUNNING, True), (WorkloadStatus.COMPLETED, False), (WorkloadStatus.ERROR, False)],
+    )
+    def test_stop_if_running_stops_only_a_running_workload(self, status, stopped):
+        class StubWorkload(Workload):
+            def start(self):
+                pass
+
+            stop = MagicMock()
+
+            def get_result(self):
+                return None
+
+        workload = StubWorkload()
+        workload._workload_status = status
+        workload.stop_if_running()
+        assert workload.stop.called is stopped
+
     def test_wait_for_completion_returns_true_when_predicate_succeeds(self):
         class CompletingWorkload(Workload):
             def __init__(self):

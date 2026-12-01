@@ -9,6 +9,7 @@ With --token-column, a sample goes to /v1/completions as the dataset's token ids
 benchmark's reference model expects them. With --chat-messages, it goes to /v1/chat/completions
 as the benchmark's prompt in messages, for the server to apply the served model's own template.
 
+Runs in the MLPerf harness venv (mlcommons-loadgen, aiohttp, pandas), not the test's own.
 Offline sends every sample at once, at most --max-concurrency in flight; Server and SingleStream
 stream each response and report its first token to LoadGen, for TTFT and TPOT.
 """
@@ -32,6 +33,7 @@ SCENARIOS = {
     "SingleStream": lg.TestScenario.SingleStream,
 }
 
+#: gpt-oss-120b's system instructions, from inside its Harmony-formatted prompt.
 DEVELOPER = re.compile(r"<\|start\|>developer<\|message\|># Instructions\s*(.*?)<\|end\|>", re.S)
 
 
@@ -64,6 +66,7 @@ CHAT_MESSAGES = {
     "gpt-oss-120b": gpt_oss_120b_messages,
 }
 
+#: Kept in sut_stats.json, for the test to report why requests failed.
 MAX_RECORDED_ERRORS = 10
 
 
