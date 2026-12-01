@@ -322,6 +322,42 @@ class TestAgentxRows:
         rows = {row[0]: row[1] for row in report_agentx.agentx_summary_rows(result)}
         assert rows["QPS mean"] == "-"
 
+    def test_latencies_are_reported_in_ms(self, tmp_path):
+        scored = {"request_metrics": {"latency": {"ttft": {"mean": 1.5, "p95": 2.25}, "e2el": {"mean": 12}}}}
+        result = AgentxResult(run_dir=tmp_path, artifact_dir=tmp_path, aggregate=AGGREGATE, scored=scored)
+        rows = {row[0]: row[1:] for row in report_agentx.agentx_summary_rows(result)}
+        assert rows["TTFT mean"] == ["1,500", "ms"]
+        assert rows["TTFT p95"] == ["2,250", "ms"]
+        assert rows["E2E latency mean"] == ["12,000", "ms"]
+
+    def test_p99_and_tpot_rows_come_from_aiperf(self, tmp_path):
+        result = AgentxResult(run_dir=tmp_path, artifact_dir=tmp_path, aggregate=AGGREGATE, scored=SCORED)
+        rows = {row[0]: row[1:] for row in report_agentx.agentx_summary_rows(result)}
+        assert rows["TTFT p99 (aiperf)"] == ["2,500", "ms"]
+        assert rows["TPOT mean (aiperf ITL)"] == ["20", "ms"]
+        assert rows["TPOT p99 (aiperf ITL)"] == ["40", "ms"]
+
+    @pytest.mark.parametrize(
+        ("metric", "shown"),
+        [
+            ({"unit": "s", "avg": 1.0, "p99": 2.5}, "2,500"),
+            ({"unit": "ns", "avg": 1.0, "p99": 2_500_000.0}, "2.5"),
+            ({"unit": "ms", "avg": 1.0}, "-"),
+            ({"unit": "tokens", "avg": 1.0, "p99": 2.0}, "-"),
+        ],
+    )
+    def test_aiperf_p99_converts_its_unit_and_is_dash_when_missing(self, tmp_path, metric, shown):
+        aggregate = {**AGGREGATE, "time_to_first_token": metric}
+        result = AgentxResult(run_dir=tmp_path, artifact_dir=tmp_path, aggregate=aggregate)
+        rows = {row[0]: row[1] for row in report_agentx.agentx_summary_rows(result)}
+        assert rows["TTFT p99 (aiperf)"] == shown
+
+    def test_latency_distributions_in_ms_and_interactivity_unchanged(self):
+        latency = {"itl": {"mean": 0.02, "p95": None}, "intvty": {"mean": 50.0}}
+        rows = report_agentx.agentx_stat_rows(report_agentx.latency_in_ms(latency), report_agentx.LATENCY_UNITS)
+        assert rows[0][:4] == ["itl", "ms", "20", "-"]
+        assert rows[1][:3] == ["intvty", "tok/s/user", "50.0"]
+
     def test_stat_rows_skip_empty_families(self):
         rows = report_agentx.agentx_stat_rows({"ttft": {"mean": 1.0}, "tpot": {}}, {"ttft": "s"})
         assert rows == [["ttft", "s", "1", "-", "-", "-", "-", "-"]]

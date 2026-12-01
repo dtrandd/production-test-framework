@@ -28,7 +28,6 @@ from production_test_framework.workload.mlperf_workload import (
 )
 from production_test_framework.workload.workload import WorkloadResult, WorkloadStatus
 
-#: Entries as LoadGen writes them to mlperf_log_detail.txt, from a Server run on 8 GPUs.
 DETAIL = {
     "result_validity": "VALID",
     "result_completed_tokens_per_second": 1929.14,

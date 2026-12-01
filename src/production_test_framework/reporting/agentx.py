@@ -29,6 +29,7 @@ __all__ = [
     "agentx_summary_rows",
     "aiperf_metric_rows",
     "flattened_rows",
+    "latency_in_ms",
     "png_figure",
     "report_agentx_configuration",
     "report_agentx_result",
@@ -41,13 +42,11 @@ ECONOMICS_TITLE = "AgentX economics"
 
 AIPERF_STAT_COLUMNS = ("avg", "p50", "p90", "p95", "p99", "min", "max", "std")
 
-#: InferenceX reports latencies in seconds and interactivity in tokens per second per user.
+#: Latency families InferenceX reports in seconds; the report shows them in ms, as the other tools do.
+SECOND_LATENCIES = frozenset({"ttft", "e2el", "itl", "tpot", "full_response_itl"})
+
 LATENCY_UNITS = {
-    "ttft": "s",
-    "e2el": "s",
-    "itl": "s",
-    "tpot": "s",
-    "full_response_itl": "s",
+    **dict.fromkeys(SECOND_LATENCIES, "ms"),
     "intvty": "tok/s/user",
     "e2e_norm_intvty": "tok/s/user",
     "full_response_intvty": "tok/s/user",
@@ -68,6 +67,36 @@ def _get(data: Mapping[str, Any] | None, *keys: str) -> Any:
 
 def _percent(value: Any) -> str:
     return "-" if value is None else f"{float(value) * 100:.2f}%"
+
+
+def _ms(seconds: Any) -> Any:
+    """*seconds* in milliseconds; anything that is not a number unchanged."""
+    if isinstance(seconds, int | float) and not isinstance(seconds, bool):
+        return seconds * 1000
+    return seconds
+
+
+#: aiperf time units, as a factor to milliseconds.
+_TO_MS = {"ns": 1e-6, "us": 1e-3, "ms": 1.0, "s": 1000.0, "sec": 1000.0}
+
+
+def _aiperf_ms(result: AgentxResult, metric: str, stat: str) -> float | None:
+    """One stat of an aiperf latency metric in milliseconds, or None when aiperf lacks it."""
+    entry = result.metrics.get(metric) or {}
+    value, factor = entry.get(stat), _TO_MS.get(str(entry.get("unit", "")))
+    if factor is None or not isinstance(value, int | float) or isinstance(value, bool):
+        return None
+    return value * factor
+
+
+def latency_in_ms(latency: Mapping[str, Any]) -> dict[str, Any]:
+    """InferenceX's latency distributions with the :data:`SECOND_LATENCIES` ones in milliseconds."""
+    return {
+        name: {stat: _ms(value) for stat, value in stats.items()}
+        if name in SECOND_LATENCIES and isinstance(stats, Mapping)
+        else stats
+        for name, stats in latency.items()
+    }
 
 
 def _axis_value(value: float, unit: str) -> str:
@@ -110,10 +139,13 @@ def agentx_summary_rows(result: AgentxResult) -> list[list[str]]:
             format_cell(_get(throughput, "per_gpu", "output_tput_tps"), "tok/s/GPU"),
             "tok/s/GPU",
         ],
-        ["TTFT mean", format_cell(_get(requests, "latency", "ttft", "mean")), "s"],
-        ["TTFT p95", format_cell(_get(requests, "latency", "ttft", "p95")), "s"],
+        ["TTFT mean", format_cell(_ms(_get(requests, "latency", "ttft", "mean"))), "ms"],
+        ["TTFT p95", format_cell(_ms(_get(requests, "latency", "ttft", "p95"))), "ms"],
+        ["TTFT p99 (aiperf)", format_cell(_aiperf_ms(result, "time_to_first_token", "p99")), "ms"],
+        ["TPOT mean (aiperf ITL)", format_cell(_aiperf_ms(result, "inter_token_latency", "avg")), "ms"],
+        ["TPOT p99 (aiperf ITL)", format_cell(_aiperf_ms(result, "inter_token_latency", "p99")), "ms"],
         ["interactivity mean", format_cell(_get(requests, "latency", "intvty", "mean"), "tok/s/user"), "tok/s/user"],
-        ["E2E latency mean", format_cell(_get(requests, "latency", "e2el", "mean")), "s"],
+        ["E2E latency mean", format_cell(_ms(_get(requests, "latency", "e2el", "mean"))), "ms"],
         ["theoretical prefix cache hit rate", _percent(_get(requests, "cache", "theoretical_cache_hit_rate")), ""],
         ["GPU prefix cache hit rate (server)", _percent(_get(server, "cache", "gpu_cache_hit_rate")), ""],
         ["GPU KV cache usage (server)", _percent(_get(server, "kv_cache", "gpu_usage_pct")), ""],
@@ -250,7 +282,10 @@ def _report_agentx_tables(reporter, result: AgentxResult, runtime: float) -> Non
     headers = ["distribution", "unit", *STAT_COLUMNS]
     if latency := _get(scored, "request_metrics", "latency"):
         reporter.table(
-            headers, agentx_stat_rows(latency, LATENCY_UNITS), title="AgentX latency and interactivity", left={1}
+            headers,
+            agentx_stat_rows(latency_in_ms(latency), LATENCY_UNITS),
+            title="AgentX latency and interactivity",
+            left={1},
         )
     if tokens := _get(scored, "request_metrics", "tokens"):
         reporter.table(headers, agentx_token_rows(tokens), title="AgentX tokens per request", left={1})
