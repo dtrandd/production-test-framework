@@ -8,7 +8,7 @@ from ..agentx.power import PowerSummary
 from ..workload.mlperf_workload import INFERENCE_REF, LOADGEN_VERSION, MLPERF_ROUND, MlperfResult, MlperfWorkload
 from ..workload.workload import WorkloadResult
 from .environment import benchmark_option_rows, display_path
-from .formatting import format_cell, format_number
+from .formatting import convert_time, format_cell, format_number
 from .power import report_power
 
 __all__ = ["report_mlperf_configuration", "report_mlperf_result"]
@@ -37,9 +37,7 @@ HEADLINE = (
 
 def _cell(value: Any, unit: str = "") -> str:
     """LoadGen's nanosecond latencies in milliseconds, anything else as :func:`format_cell` shows it."""
-    if unit == "ms" and isinstance(value, int | float) and not isinstance(value, bool):
-        value = value / 1e6
-    return format_cell(value, unit)
+    return format_cell(convert_time(value, "ns") if unit == "ms" else value, unit)
 
 
 def report_mlperf_configuration(reporter, workload: MlperfWorkload, extra_rows: list[list[str]]) -> None:

@@ -16,7 +16,7 @@ from ..workload.agentx_workload import AgentxResult, AgentxWorkload
 from ..workload.workload import WorkloadResult
 from .charts import latency_percentile_figure, scatter_figure
 from .environment import benchmark_option_rows, display_path
-from .formatting import format_cell, format_duration, format_for_unit, format_number
+from .formatting import convert_time, format_cell, format_duration, format_for_unit, format_number
 from .power import report_power
 from .workload import _token_ratio
 
@@ -69,30 +69,17 @@ def _percent(value: Any) -> str:
     return "-" if value is None else f"{float(value) * 100:.2f}%"
 
 
-def _ms(seconds: Any) -> Any:
-    """*seconds* in milliseconds; anything that is not a number unchanged."""
-    if isinstance(seconds, int | float) and not isinstance(seconds, bool):
-        return seconds * 1000
-    return seconds
-
-
-#: aiperf time units, as a factor to milliseconds.
-_TO_MS = {"ns": 1e-6, "us": 1e-3, "ms": 1.0, "s": 1000.0, "sec": 1000.0}
-
-
 def _aiperf_ms(result: AgentxResult, metric: str, stat: str) -> float | None:
     """One stat of an aiperf latency metric in milliseconds, or None when aiperf lacks it."""
     entry = result.metrics.get(metric) or {}
-    value, factor = entry.get(stat), _TO_MS.get(str(entry.get("unit", "")))
-    if factor is None or not isinstance(value, int | float) or isinstance(value, bool):
-        return None
-    return value * factor
+    value = convert_time(entry.get(stat), str(entry.get("unit", "")))
+    return None if isinstance(value, bool) or not isinstance(value, int | float) else value
 
 
 def latency_in_ms(latency: Mapping[str, Any]) -> dict[str, Any]:
     """InferenceX's latency distributions with the :data:`SECOND_LATENCIES` ones in milliseconds."""
     return {
-        name: {stat: _ms(value) for stat, value in stats.items()}
+        name: {stat: convert_time(value, "s") for stat, value in stats.items()}
         if name in SECOND_LATENCIES and isinstance(stats, Mapping)
         else stats
         for name, stats in latency.items()
@@ -139,13 +126,13 @@ def agentx_summary_rows(result: AgentxResult) -> list[list[str]]:
             format_cell(_get(throughput, "per_gpu", "output_tput_tps"), "tok/s/GPU"),
             "tok/s/GPU",
         ],
-        ["TTFT mean", format_cell(_ms(_get(requests, "latency", "ttft", "mean"))), "ms"],
-        ["TTFT p95", format_cell(_ms(_get(requests, "latency", "ttft", "p95"))), "ms"],
+        ["TTFT mean", format_cell(convert_time(_get(requests, "latency", "ttft", "mean"), "s")), "ms"],
+        ["TTFT p95", format_cell(convert_time(_get(requests, "latency", "ttft", "p95"), "s")), "ms"],
         ["TTFT p99 (aiperf)", format_cell(_aiperf_ms(result, "time_to_first_token", "p99")), "ms"],
         ["TPOT mean (aiperf ITL)", format_cell(_aiperf_ms(result, "inter_token_latency", "avg")), "ms"],
         ["TPOT p99 (aiperf ITL)", format_cell(_aiperf_ms(result, "inter_token_latency", "p99")), "ms"],
         ["interactivity mean", format_cell(_get(requests, "latency", "intvty", "mean"), "tok/s/user"), "tok/s/user"],
-        ["E2E latency mean", format_cell(_ms(_get(requests, "latency", "e2el", "mean"))), "ms"],
+        ["E2E latency mean", format_cell(convert_time(_get(requests, "latency", "e2el", "mean"), "s")), "ms"],
         ["theoretical prefix cache hit rate", _percent(_get(requests, "cache", "theoretical_cache_hit_rate")), ""],
         ["GPU prefix cache hit rate (server)", _percent(_get(server, "cache", "gpu_cache_hit_rate")), ""],
         ["GPU KV cache usage (server)", _percent(_get(server, "kv_cache", "gpu_usage_pct")), ""],

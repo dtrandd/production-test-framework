@@ -17,8 +17,10 @@ __all__ = [
     "COMPACT_DECIMALS",
     "SIGNIFICANT_DECIMALS",
     "STATUS_CLASS",
+    "TIME_UNITS",
     "ReportFormat",
     "Table",
+    "convert_time",
     "format_cell",
     "format_delta",
     "format_duration",
@@ -92,6 +94,20 @@ def _format_decimal(value: float, significant: int | None = None) -> str:
     if float(value).is_integer():
         return f"{int(value):,}"
     return f"{value:,.{_decimal_places(value, significant)}f}"
+
+
+#: Time units, as powers of ten of a second; "sec" is aiperf's name for seconds.
+TIME_UNITS = {"ns": -9, "us": -6, "ms": -3, "s": 0, "sec": 0}
+
+
+def convert_time(value: Any, from_unit: str, to_unit: str = "ms") -> Any:
+    """*value* from one of :data:`TIME_UNITS` to another; a non-number unchanged, None for an unknown unit."""
+    if not isinstance(value, int | float) or isinstance(value, bool):
+        return value
+    if from_unit not in TIME_UNITS or to_unit not in TIME_UNITS:
+        return None
+    shift = TIME_UNITS[from_unit] - TIME_UNITS[to_unit]
+    return value * 10**shift if shift >= 0 else value / 10**-shift
 
 
 def format_value(value: float | None, significant: int | None = None) -> str:

@@ -10,7 +10,7 @@ from unittest.mock import patch
 import pytest
 
 from production_test_framework.reporting import agentx as report_agentx
-from production_test_framework.reporting.formatting import ReportFormat, format_for_unit
+from production_test_framework.reporting.formatting import ReportFormat, convert_time, format_for_unit
 from production_test_framework.reporting.report import Reporter
 from production_test_framework.ssh import CommandResult
 from production_test_framework.workload.agentx_workload import (
@@ -397,6 +397,29 @@ class TestFormatForUnit:
     def test_other_units_are_unchanged(self):
         assert format_for_unit(1.6530, "J/tok") == "1.653"
         assert format_for_unit(6994670.82, "tok/$") == "6,994,670.82"
+
+
+class TestConvertTime:
+    @pytest.mark.parametrize(
+        ("value", "from_unit", "to_unit", "converted"),
+        [
+            (0.5, "s", "ms", 500.0),
+            (1.5, "sec", "ms", 1500.0),
+            (1_500_000, "ns", "ms", 1.5),
+            (2_000_000_000, "ns", "s", 2.0),
+            (250, "us", "ms", 0.25),
+            (7, "ms", "ms", 7),
+        ],
+    )
+    def test_converts_between_units(self, value, from_unit, to_unit, converted):
+        assert convert_time(value, from_unit, to_unit) == pytest.approx(converted)
+
+    @pytest.mark.parametrize("value", [None, "-", True])
+    def test_leaves_a_non_number_unchanged(self, value):
+        assert convert_time(value, "s") is value
+
+    def test_unknown_unit_is_none(self):
+        assert convert_time(1.0, "fortnight") is None
 
 
 class TestExitSummary:
