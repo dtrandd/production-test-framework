@@ -3,29 +3,16 @@
 
 from ipaddress import ip_interface
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
-import grpc
 import pytest
 
 from production_test_framework.switch.exceptions import SwitchAPIError, SwitchNotSupportedError
 from production_test_framework.switch.models import FecEncoding, LldpNeighbor, MacEntry, NetworkSwitchConfig, Port
-from production_test_framework.switch.openconfig import openconfig_switch
-from production_test_framework.switch.openconfig.openconfig_switch import OpenConfigSwitch, _without
+from production_test_framework.switch.openconfig import gnmi_client, openconfig_switch
+from production_test_framework.switch.openconfig.openconfig_switch import OpenConfigSwitch
 
 NI = "network-instances/network-instance[name=default]"
-
-
-class _Rpc(grpc.RpcError):
-    def __init__(self, code: grpc.StatusCode, details: str) -> None:
-        super().__init__(details)
-        self._code, self._details = code, details
-
-    def code(self) -> grpc.StatusCode:
-        return self._code
-
-    def details(self) -> str:
-        return self._details
 
 
 class _Client:
@@ -47,16 +34,9 @@ class _Client:
 
 def _switch(responses: dict[tuple[str, ...], Any] | None = None, encoding: str = "json_ietf"):
     switch = OpenConfigSwitch(NetworkSwitchConfig(host="h", username="u", password="p", port=9339))
-    switch._encoding = encoding
+    switch._gnmi.encoding = encoding
     client = _Client(responses or {})
-
-    def call(what, fn):
-        try:
-            return fn(client)
-        except grpc.RpcError as exc:
-            raise openconfig_switch._switch_error(what, exc) from exc
-
-    switch._call = call  # type: ignore[method-assign]
+    switch._gnmi.call = lambda what, fn: fn(client)  # type: ignore[method-assign]
     return switch, client
 
 
@@ -113,7 +93,7 @@ def test_port_reads_one_interface_under_a_prefix() -> None:
 
 
 def test_port_not_found() -> None:
-    switch, _ = _switch({("interfaces/interface[name=Ethernet9/9]/state",): _Rpc(grpc.StatusCode.NOT_FOUND, "no such")})
+    switch, _ = _switch({("interfaces/interface[name=Ethernet9/9]/state",): gnmi_client.PathNotFound("no such")})
     with pytest.raises(SwitchAPIError, match="port Ethernet9/9 not found"):
         switch.port("Ethernet9/9")
 
@@ -253,12 +233,29 @@ def test_port_bridge(state: dict, mode: str, native_vlan: int) -> None:
     assert (bridge.mode, bridge.native_vlan, bridge.learning) == (mode, native_vlan, True)
 
 
-def test_port_bridge_of_a_routed_port_and_unsupported_learning() -> None:
-    switch, _ = _switch(
-        {(f"{NI}/fdb/state/mac-learning",): _Rpc(grpc.StatusCode.UNIMPLEMENTED, "fdb")},
-    )
+def test_port_bridge_of_a_routed_port() -> None:
+    state = "interfaces/interface[name=Ethernet1/1]/state"
+    switch, _ = _switch({(state,): _response(("interfaces/interface[name=Ethernet1/1]", _interface("Ethernet1/1")))})
     bridge = switch.port_bridge("Ethernet1/1")
     assert (bridge.mode, bridge.native_vlan, bridge.learning) == (None, None, None)
+
+
+def test_port_bridge_of_a_missing_port() -> None:
+    switch, _ = _switch()
+    with pytest.raises(SwitchAPIError, match="not found"):
+        switch.port_bridge("Ethernet9/9")
+
+
+def test_port_bridge_with_unsupported_learning() -> None:
+    path = "interfaces/interface[name=Ethernet1/1]/ethernet/switched-vlan/state"
+    switch, _ = _switch(
+        {
+            (path,): _response((path, {"interface-mode": "ACCESS", "access-vlan": 10})),
+            (f"{NI}/fdb/state/mac-learning",): SwitchNotSupportedError("fdb"),
+        }
+    )
+    bridge = switch.port_bridge("Ethernet1/1")
+    assert (bridge.mode, bridge.native_vlan, bridge.learning) == ("access", 10, None)
 
 
 # --- writes -------------------------------------------------------------------
@@ -301,21 +298,6 @@ def test_delete_vlan_removes_it_from_every_port_in_one_set() -> None:
     ]
 
 
-@pytest.mark.parametrize(
-    ("trunks", "vid", "rest"),
-    [
-        ([10, 20], 10, [20]),
-        (["10..20"], 10, ["11..20"]),
-        (["10..20"], 20, ["10..19"]),
-        (["10..20"], 15, ["10..14", "16..20"]),
-        (["10..12"], 11, [10, 12]),
-        (["10..20"], 30, ["10..20"]),
-    ],
-)
-def test_without(trunks: list, vid: int, rest: list) -> None:
-    assert _without(trunks, vid) == rest
-
-
 # --- FEC ----------------------------------------------------------------------
 
 _FEC = "interfaces/interface[name=Ethernet1/1]/ethernet/config/fec-mode"
@@ -346,7 +328,7 @@ def test_port_fec_unknown_mode() -> None:
 
 
 def test_port_fec_the_switch_does_not_map() -> None:
-    switch, _ = _switch({(_FEC,): _Rpc(grpc.StatusCode.UNKNOWN, "Property is not mapped")})
+    switch, _ = _switch({(_FEC,): SwitchNotSupportedError("not supported by the switch")})
     with pytest.raises(SwitchNotSupportedError, match="not supported by the switch"):
         switch.port_fec("Ethernet1/1")
 
@@ -358,13 +340,20 @@ def test_port_fec_the_switch_does_not_map() -> None:
         (FecEncoding.FIRE_CODE, None, "json", "FEC_FC"),
         (FecEncoding.REED_SOLOMON, "openconfig-if-ethernet:SPEED_100GB", "json", "FEC_RS528"),
         (FecEncoding.REED_SOLOMON, "SPEED_400GB", "json", "FEC_RS544"),
-        (FecEncoding.REED_SOLOMON, None, "json", "FEC_RS528"),
     ],
 )
 def test_set_port_fec(fec: FecEncoding, speed: str | None, encoding: str, value: str) -> None:
     switch, client = _switch({(_SPEED,): _response((_SPEED, speed)) if speed else {}}, encoding=encoding)
     switch.set_port_fec("Ethernet1/1", fec)
     assert client.sets == [{"delete": None, "replace": None, "update": [(_FEC, value)]}]
+
+
+@pytest.mark.parametrize("speed", [None, "openconfig-if-ethernet:SPEED_UNKNOWN"])
+def test_set_port_fec_reed_solomon_needs_the_port_speed(speed: str | None) -> None:
+    switch, client = _switch({(_SPEED,): _response((_SPEED, speed)) if speed else {}})
+    with pytest.raises(SwitchAPIError, match="port speed"):
+        switch.set_port_fec("Ethernet1/1", FecEncoding.REED_SOLOMON)
+    assert client.sets == []
 
 
 def test_set_port_fec_to_the_switch_default() -> None:
@@ -398,7 +387,7 @@ def test_svi_address_prefers_ipv4_and_skips_link_local() -> None:
 
 
 def test_svi_address_without_an_svi() -> None:
-    switch, _ = _switch({(f"{_SVI}/routed-vlan",): _Rpc(grpc.StatusCode.NOT_FOUND, "no vlan5")})
+    switch, _ = _switch({(f"{_SVI}/routed-vlan",): gnmi_client.PathNotFound("no vlan5")})
     assert switch.svi_address("5") is None
 
 
@@ -425,13 +414,14 @@ def test_set_svi_address_none_removes_the_svi_and_tolerates_none_there() -> None
     assert client.sets == [{"delete": [_SVI], "replace": None, "update": None}]
 
     switch, _ = _switch()
-    switch._set = MagicMock(side_effect=openconfig_switch._PathNotFound("gone"))  # type: ignore[method-assign]
+    switch._gnmi.set = MagicMock(side_effect=gnmi_client.PathNotFound("gone"))  # type: ignore[method-assign]
     switch.set_svi_address("5", None)
 
 
 def test_svi_name_is_configurable() -> None:
-    switch, client = _switch()
-    switch._svi_name = "Vlan{}"
+    client = _Client({})
+    switch = OpenConfigSwitch(NetworkSwitchConfig(host="h", username="u", password="p", port=9339), svi_name="Vlan{}")
+    switch._gnmi.call = lambda what, fn: fn(client)  # type: ignore[method-assign]
     switch.set_svi_address("7", None)
     assert client.sets[0]["delete"] == ["interfaces/interface[name=Vlan7]"]
 
@@ -465,67 +455,8 @@ def test_status_without_components() -> None:
     switch, _ = _switch(
         {
             ("system/state",): _response(("system/state", {"hostname": "nexus"})),
-            ("components/component/state",): _Rpc(grpc.StatusCode.UNIMPLEMENTED, "components"),
+            ("components/component/state",): SwitchNotSupportedError("components"),
         }
     )
     status = switch.status
     assert (status.hostname, status.uptime, status.model) == ("nexus", None, None)
-
-
-# --- the gNMI session and its errors ------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("code", "details", "error"),
-    [
-        (grpc.StatusCode.UNIMPLEMENTED, "Get", SwitchNotSupportedError),
-        (grpc.StatusCode.INVALID_ARGUMENT, "Property is not mapped", SwitchNotSupportedError),
-        (grpc.StatusCode.INVALID_ARGUMENT, "bad value", SwitchAPIError),
-        (grpc.StatusCode.NOT_FOUND, "missing", openconfig_switch._PathNotFound),
-    ],
-)
-def test_switch_error_from_a_wrapped_rpc_error(code: grpc.StatusCode, details: str, error: type) -> None:
-    wrapped = openconfig_switch.gNMIException("Get failed", _Rpc(code, details))
-    got = openconfig_switch._switch_error("Get", wrapped)
-    assert type(got) is error
-    assert details in str(got)
-
-
-def test_call_picks_json_ietf_once_and_wraps_errors() -> None:
-    client = MagicMock()
-    client.capabilities.return_value = {"supported_encodings": ["proto", "json", "json_ietf"]}
-    client.get.return_value = {}
-    session = MagicMock()
-    session.__enter__.return_value = client
-    with patch.object(openconfig_switch, "gNMIclient", return_value=session) as gnmi:
-        switch = OpenConfigSwitch(
-            NetworkSwitchConfig(host="h", username="u", password="p", port=50051, verify_tls=False)
-        )
-        assert switch._get("system/state") == {}
-        assert switch._encoding == "json_ietf"
-        gnmi.assert_called_once_with(target=("h", 50051), username="u", password="p", skip_verify=True, gnmi_timeout=60)
-
-        client.get.side_effect = openconfig_switch.gNMIException("Get", _Rpc(grpc.StatusCode.UNAVAILABLE, "down"))
-        with pytest.raises(SwitchAPIError, match="down"):
-            switch._get("system/state")
-    assert client.capabilities.call_count == 1
-
-
-def test_call_wraps_an_unreachable_switch() -> None:
-    session = MagicMock()
-    session.__enter__.side_effect = grpc.FutureTimeoutError()
-    with patch.object(openconfig_switch, "gNMIclient", return_value=session):
-        switch = OpenConfigSwitch(NetworkSwitchConfig(host="h", username="u", password="p"))
-        with pytest.raises(SwitchAPIError, match="gNMI Get"):
-            switch._get("system/state")
-
-
-def test_call_rejects_a_switch_without_json() -> None:
-    client = MagicMock()
-    client.capabilities.return_value = {"supported_encodings": ["proto"]}
-    session = MagicMock()
-    session.__enter__.return_value = client
-    with patch.object(openconfig_switch, "gNMIclient", return_value=session):
-        switch = OpenConfigSwitch(NetworkSwitchConfig(host="h", username="u", password="p"))
-        with pytest.raises(SwitchNotSupportedError, match="neither JSON encoding"):
-            switch._get("system/state")
