@@ -11,13 +11,12 @@ import statistics
 import threading
 from dataclasses import dataclass, field
 
-from ..helper import run_command
+from ..gpus import AMD, NVIDIA, AmdSmiError, GpuVendor, amd_smi_json, amd_smi_number
 from ..host import Host
-from ..vllm.server import AMD, NVIDIA, GpuVendor, amd_smi_number, parse_amd_smi_json
 
 __all__ = [
-    "AMD_GPU_LIMIT_COMMAND",
-    "AMD_GPU_POWER_COMMAND",
+    "AMD_GPU_LIMIT_ARGS",
+    "AMD_GPU_POWER_ARGS",
     "GPU_POWER_COMMAND",
     "NEEDS_SUDO",
     "SERVER_POWER_COMMAND",
@@ -31,8 +30,8 @@ __all__ = [
 ]
 
 GPU_POWER_COMMAND = ("nvidia-smi", "--query-gpu=power.draw,power.limit", "--format=csv,noheader,nounits")
-AMD_GPU_POWER_COMMAND = ("amd-smi", "metric", "--power", "--json")
-AMD_GPU_LIMIT_COMMAND = ("amd-smi", "static", "--limit", "--json")
+AMD_GPU_POWER_ARGS = ("metric", "--power")
+AMD_GPU_LIMIT_ARGS = ("static", "--limit")
 SERVER_POWER_COMMAND = ("sudo", "ipmitool", "dcmi", "power", "reading")
 
 DEFAULT_SAMPLE_INTERVAL = 5.0
@@ -53,10 +52,6 @@ class SudoRequired(PowerReadingUnavailable):
     """The reading needs root, and sudo would not run without a password."""
 
 
-def _argv(command: tuple[str, ...], host: Host | None) -> list[str]:
-    return host.argv(command) if host else list(command)
-
-
 def gpu_power_watts(
     host: Host | None = None, vendor: GpuVendor = NVIDIA, amd_limits: dict[int, float | None] | None = None
 ) -> list[tuple[float, float | None]]:
@@ -67,7 +62,7 @@ def gpu_power_watts(
     if vendor is AMD:
         return _amd_power_watts(host, amd_limits)
     command = shlex.join(GPU_POWER_COMMAND)
-    result = run_command(_argv(GPU_POWER_COMMAND, host), timeout=15)
+    result = (host or Host()).run(GPU_POWER_COMMAND, timeout=15)
     if not result.success:
         raise PowerReadingUnavailable(command, result.stderr or f"exit status {result.returncode}")
     readings = []
@@ -82,15 +77,12 @@ def gpu_power_watts(
     return readings
 
 
-def _amd_json(command: tuple[str, ...], host: Host | None) -> dict[int, dict]:
-    """amd-smi's JSON for *command*, by GPU index."""
-    result = run_command(_argv(command, host), timeout=15)
-    if not result.success:
-        raise PowerReadingUnavailable(shlex.join(command), result.stderr or f"exit status {result.returncode}")
+def _amd_json(args: tuple[str, ...], host: Host | None) -> dict[int, dict]:
+    """amd-smi's JSON for *args*, by GPU index."""
     try:
-        entries = parse_amd_smi_json(result.stdout)
-    except ValueError as exc:
-        raise PowerReadingUnavailable(shlex.join(command), str(exc)) from exc
+        entries = amd_smi_json(host, *args, timeout=15)
+    except AmdSmiError as exc:
+        raise PowerReadingUnavailable(exc.command, exc.reason) from exc
     return {entry["gpu"]: entry for entry in entries if "gpu" in entry}
 
 
@@ -102,7 +94,7 @@ def _first_number(*values) -> float | None:
 def amd_power_limits(host: Host | None = None) -> dict[int, float | None]:
     """Each AMD GPU's power cap in watts, by index, from amd-smi; None where it reports none."""
     caps = {}
-    for index, entry in _amd_json(AMD_GPU_LIMIT_COMMAND, host).items():
+    for index, entry in _amd_json(AMD_GPU_LIMIT_ARGS, host).items():
         limit = entry.get("limit") or {}
         ppt0 = limit.get("ppt0") or {}
         caps[index] = _first_number(ppt0.get("socket_power_limit"), limit.get("max_power"), limit.get("power_cap"))
@@ -111,7 +103,7 @@ def amd_power_limits(host: Host | None = None) -> dict[int, float | None]:
 
 def _amd_power_watts(host: Host | None, limits: dict[int, float | None] | None) -> list[tuple[float, float | None]]:
     """Each AMD GPU's socket power, and its power cap, from amd-smi."""
-    power = _amd_json(AMD_GPU_POWER_COMMAND, host)
+    power = _amd_json(AMD_GPU_POWER_ARGS, host)
     if limits is None:
         limits = amd_power_limits(host)
     readings = []
@@ -121,7 +113,7 @@ def _amd_power_watts(host: Host | None, limits: dict[int, float | None] | None) 
         if draw is not None:
             readings.append((draw, limits.get(index)))
     if not readings:
-        raise PowerReadingUnavailable(shlex.join(AMD_GPU_POWER_COMMAND), "reported no GPU power")
+        raise PowerReadingUnavailable(shlex.join(("amd-smi", *AMD_GPU_POWER_ARGS)), "reported no GPU power")
     return readings
 
 
@@ -129,7 +121,7 @@ def server_power_watts(host: Host | None = None) -> float:
     """The BMC's instantaneous wall power for *host*, else this machine, through non-interactive sudo."""
     command = shlex.join(SERVER_POWER_COMMAND)
     sudo, *rest = SERVER_POWER_COMMAND
-    result = run_command(_argv((sudo, "-n", *rest), host), timeout=30)
+    result = (host or Host()).run((sudo, "-n", *rest), timeout=30)
     if not result.success:
         reason = (result.stderr or f"exit status {result.returncode}").splitlines()[0]
         raise (SudoRequired if reason.startswith("sudo:") else PowerReadingUnavailable)(command, reason)

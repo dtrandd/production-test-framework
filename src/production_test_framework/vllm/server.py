@@ -23,6 +23,7 @@ from urllib.parse import urlparse
 import requests
 
 from ..docker import docker_argv, force_remove_container, label_args, unique_container_name
+from ..gpus import AMD, GPU_VENDORS, NVIDIA, AmdSmiError, GpuVendor, amd_smi_json, amd_smi_number
 from ..helper import poll_until
 from ..host import Host
 from ..workload.inferencex_workload import benchmark_option_argv
@@ -33,8 +34,10 @@ __all__ = [
     "GPU_VENDORS",
     "KV_CONNECTORS",
     "NVIDIA",
+    "ROCM_VLLM_IMAGE",
     "ROUTER_IMAGE",
     "VLLM_IMAGE",
+    "VLLM_IMAGES",
     "Gpu",
     "GpuVendor",
     "HostGpus",
@@ -111,24 +114,11 @@ class VllmError(Exception):
     """vLLM cannot be started on the host. The message says why and what to do about it."""
 
 
-@dataclass(frozen=True)
-class GpuVendor:
-    """
-    A GPU vendor: the command-line tool its driver installs, the vLLM image built for its GPUs,
-    and what to check when the GPUs cannot be used.
-    """
+#: The vLLM image built for each vendor's GPUs.
+VLLM_IMAGES = {NVIDIA: VLLM_IMAGE, AMD: ROCM_VLLM_IMAGE}
 
-    name: str
-    tool: str
-    image: str
-    hint: str
-
-
-NVIDIA = GpuVendor("NVIDIA", "nvidia-smi", VLLM_IMAGE, NVIDIA_HINT)
-AMD = GpuVendor("AMD", "amd-smi", ROCM_VLLM_IMAGE, AMD_HINT)
-
-#: In the order tried: a host can have a vendor's tool without its GPUs, so the first that lists GPUs wins.
-GPU_VENDORS = (NVIDIA, AMD)
+#: What to check on the target when a vendor's GPUs cannot be used.
+GPU_HINTS = {NVIDIA: NVIDIA_HINT, AMD: AMD_HINT}
 
 
 @dataclass(frozen=True)
@@ -218,45 +208,13 @@ def _nvidia_gpus(host: Host) -> list[Gpu]:
     return gpus
 
 
-def parse_amd_smi_json(text: str) -> list[dict[str, Any]]:
-    """
-    amd-smi's ``--json`` output, one entry per GPU: amd-smi 26 wraps them in ``gpu_data``, older
-    releases print the list itself, and either may print warnings first. Raises ValueError.
-    """
-    starts = [index for index in (text.find("["), text.find("{")) if index >= 0]
-    if not starts:
-        raise ValueError("no JSON in its output")
-    data = json.loads(text[min(starts) :])
-    entries = data.get("gpu_data") if isinstance(data, dict) else data
-    if not isinstance(entries, list):
-        raise ValueError("no GPU list in its JSON")
-    return [entry for entry in entries if isinstance(entry, dict)]
-
-
-def amd_smi_json(host: Host, *args: str) -> list[dict[str, Any]]:
-    """``amd-smi <args> --json`` on *host*, one entry per GPU. Raises :class:`VllmError` when it fails."""
-    listed = host.run(["amd-smi", *args, "--json"], timeout=30)
-    if not listed.success:
-        raise VllmError(listed.stderr or listed.stdout or f"exit status {listed.returncode}")
-    try:
-        return parse_amd_smi_json(listed.stdout)
-    except ValueError as exc:
-        raise VllmError(f"amd-smi {' '.join(args)}: {exc}") from exc
-
-
-def amd_smi_number(value: Any) -> float | None:
-    """A number as amd-smi prints one: ``{"value": 300, "unit": "W"}``, ``"300 W"``, ``300``; None for N/A."""
-    if isinstance(value, dict):
-        value = value.get("value")
-    if isinstance(value, int | float):
-        return float(value)
-    match = re.match(r"\s*([\d.]+)", str(value or ""))
-    return float(match.group(1)) if match else None
-
-
 def _amd_gpus(host: Host) -> list[Gpu]:
     gpus = []
-    for entry in amd_smi_json(host, "static", "--asic", "--vram"):
+    try:
+        entries = amd_smi_json(host, "static", "--asic", "--vram")
+    except AmdSmiError as exc:
+        raise VllmError(str(exc)) from exc
+    for entry in entries:
         mib = amd_smi_number((entry.get("vram") or {}).get("size"))
         if isinstance(entry.get("gpu"), int) and mib:
             name = (entry.get("asic") or {}).get("market_name") or "AMD GPU"
@@ -288,7 +246,7 @@ def detect_gpus(host: Host) -> HostGpus:
         if gpus:
             return HostGpus(vendor, tuple(sorted(gpus, key=lambda gpu: gpu.index)))
         problems.append(f"{vendor.tool} works but lists no GPUs on {where}.")
-    hints = " ".join(vendor.hint for vendor in installed)
+    hints = " ".join(GPU_HINTS[vendor] for vendor in installed)
     raise VllmError(f"{' '.join(problems)} So docker cannot give vLLM the GPUs. {hints}")
 
 
@@ -495,7 +453,7 @@ class VllmDeployment:
         self.args = args or {}
         self.kv_transfer = kv_transfer
         self.vendor = vendor
-        self.image = image or vendor.image
+        self.image = image or VLLM_IMAGES[vendor]
         self.env = env or {}
         self.router_image = router_image
         self.cache = cache or hf_cache(host)
@@ -603,7 +561,7 @@ class VllmDeployment:
             output = (started.stderr or started.stdout).splitlines()
             error = "\n".join(line for line in output if line.strip() and not PULL_PROGRESS.match(line))
             known = "nvidia-container" in error or "/dev/kfd" in error or "/dev/dri" in error
-            hint = f"\n{self.vendor.hint}" if known else ""
+            hint = f"\n{GPU_HINTS[self.vendor]}" if known else ""
             raise VllmError(f"docker could not start {name}: {error}{hint}")
 
     def _running(self, name: str) -> bool:

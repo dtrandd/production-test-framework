@@ -15,8 +15,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from ..gpus import parse_amd_smi_json
 from ..helper import is_localhost, run_command
-from ..vllm.server import parse_amd_smi_json
 
 __all__ = [
     "benchmark_option_rows",

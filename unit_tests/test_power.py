@@ -16,10 +16,10 @@ from production_test_framework.agentx.power import (
     gpu_power_watts,
     server_power_watts,
 )
+from production_test_framework.gpus import AMD
 from production_test_framework.host import Host
 from production_test_framework.reporting.power import power_summary_rows
 from production_test_framework.ssh import CommandResult
-from production_test_framework.vllm.server import AMD
 
 AMD_POWER = """{"gpu_data": [
   {"gpu": 0, "power": {"socket_power": {"value": 16, "unit": "W"}}},
@@ -40,7 +40,7 @@ DCMI_OUTPUT = """
 
 
 def _patched(*results):
-    return patch("production_test_framework.agentx.power.run_command", side_effect=list(results))
+    return patch("production_test_framework.host.run_command", side_effect=list(results))
 
 
 def amd_power_limits_from(text: str) -> dict[int, float | None]:

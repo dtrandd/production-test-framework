@@ -197,13 +197,13 @@ class TestDeployment:
         assert "--gpus" not in run
         assert run[run.index("--device") + 1] == "/dev/kfd" and "HIP_VISIBLE_DEVICES=0,1" in run
         assert run[run.index("--pid") + 1] == "host"
-        assert AMD.image in run
+        assert server.VLLM_IMAGES[AMD] in run
 
     def test_an_image_given_replaces_the_vendors(self, tmp_path):
         host = FakeHost()
         _deployment(host, aggregated_workers(8080, 1), log_dir=tmp_path, vendor=AMD, image="rocm/vllm:rdna").start()
         (run,) = host.docker_runs()
-        assert "rocm/vllm:rdna" in run and AMD.image not in run
+        assert "rocm/vllm:rdna" in run and server.VLLM_IMAGES[AMD] not in run
 
     def test_env_given_is_set_in_the_container(self, tmp_path):
         host = FakeHost()
