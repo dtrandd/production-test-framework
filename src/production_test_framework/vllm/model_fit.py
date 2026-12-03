@@ -51,7 +51,7 @@ OTHER_PATTERNS = ("*.json", "*.model", "*.txt", "*.jinja", "*.tiktoken")
 #: and buffers, with --enforce-eager.
 GPU_OVERHEAD_BYTES = int(0.5 * GIB)
 
-_DTYPE_BYTES = {"float32": 4, "float16": 2, "bfloat16": 2}
+_DTYPE_BYTES = {"float32": 4, "float16": 2, "bfloat16": 2, "fp8": 1}
 
 
 @dataclass(frozen=True)
@@ -68,13 +68,18 @@ class ModelFootprint:
     def missing_bytes(self) -> int:
         return max(self.download_bytes - self.cached_bytes, 0)
 
-    def kv_bytes_per_token(self, tensor_parallel: int) -> int:
-        """KV cache per token on each GPU: keys and values for every layer's share of KV heads."""
+    def kv_bytes_per_token(self, tensor_parallel: int, kv_cache_dtype: str | None = None) -> int:
+        """
+        KV cache per token on each GPU: keys and values for every layer's share of KV heads, in
+        vLLM's *kv_cache_dtype* (``auto`` or None: the model's dtype).
+        """
         config = self.config.get("text_config") or self.config
         heads = config["num_attention_heads"]
         kv_heads = config.get("num_key_value_heads") or heads
         head_dim = config.get("head_dim") or config["hidden_size"] // heads
         dtype = str(config.get("torch_dtype") or config.get("dtype") or "bfloat16")
+        if kv_cache_dtype and kv_cache_dtype != "auto":
+            dtype = "fp8" if kv_cache_dtype.startswith("fp8") else kv_cache_dtype
         # A KV head is never split: past one per GPU, they are replicated.
         per_gpu = math.ceil(kv_heads / tensor_parallel)
         return 2 * config["num_hidden_layers"] * per_gpu * head_dim * _DTYPE_BYTES.get(dtype, 2)
@@ -199,12 +204,13 @@ def gpu_shortfall(
     tensor_parallel: int,
     memory_utilization: float,
     max_model_len: int,
+    kv_cache_dtype: str | None = None,
     worker: str = "the server",
 ) -> str | None:
     """
     Why the model cannot run on GPUs of *gpu_bytes* each at *tensor_parallel*, or None if it can:
     its weights do not fit, or what they leave cannot hold the KV cache of one *max_model_len*
-    request, which vLLM needs before it will start.
+    request in *kv_cache_dtype*, which vLLM needs before it will start.
     """
     usable = gpu_bytes * memory_utilization
     weights = footprint.weight_bytes / tensor_parallel
@@ -219,7 +225,7 @@ def gpu_shortfall(
             f"{tensor_parallel} ways). The model does not fit: use more GPUs (tensor_parallel), larger "
             "ones, or a smaller model."
         )
-    kv_needed = max_model_len * footprint.kv_bytes_per_token(tensor_parallel)
+    kv_needed = max_model_len * footprint.kv_bytes_per_token(tensor_parallel, kv_cache_dtype)
     if kv_needed > kv_room:
         return (
             f"{shape}. Its {_gib(weights)} of weights leave {_gib(max(kv_room, 0))} for the KV cache, but one "

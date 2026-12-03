@@ -119,6 +119,13 @@ class TestModelFootprint:
         footprint = model_footprint("acme/model", tmp_path)
         assert footprint.kv_bytes_per_token(tensor_parallel) == 2 * 36 * kv_heads_per_gpu * 128 * 2
 
+    @pytest.mark.parametrize(
+        ("kv_cache_dtype", "value_bytes"), [(None, 2), ("auto", 2), ("fp8", 1), ("fp8_e5m2", 1), ("float32", 4)]
+    )
+    def test_kv_bytes_follow_the_kv_cache_dtype(self, hf, tmp_path, kv_cache_dtype, value_bytes):
+        footprint = model_footprint("acme/model", tmp_path)
+        assert footprint.kv_bytes_per_token(1, kv_cache_dtype) == 2 * 36 * 8 * 128 * value_bytes
+
 
 class TestShortfalls:
     @pytest.fixture
@@ -141,6 +148,20 @@ class TestShortfalls:
             footprint, gpu_bytes=16 * GIB, tensor_parallel=2, memory_utilization=0.9, max_model_len=262144
         )
         assert "for the KV cache, but one 262,144-token request needs" in message
+
+    def test_fp8_kv_cache_fits_what_the_model_dtype_does_not(self, footprint):
+        def shortfall(kv_cache_dtype):
+            return gpu_shortfall(
+                footprint,
+                gpu_bytes=16 * GIB,
+                tensor_parallel=2,
+                memory_utilization=0.9,
+                max_model_len=196608,
+                kv_cache_dtype=kv_cache_dtype,
+            )
+
+        assert "for the KV cache" in shortfall(None)
+        assert shortfall("fp8") is None
 
     def test_room_for_weights_and_one_full_request(self, footprint):
         assert (

@@ -387,6 +387,7 @@ def check_model_fits(
             tensor_parallel=len(worker.gpus),
             memory_utilization=float(args.get("gpu_memory_utilization") or VLLM_MEMORY_UTILIZATION),
             max_model_len=int(max_model_len),
+            kv_cache_dtype=args.get("kv_cache_dtype"),
             worker=f"GPU {', '.join(map(str, worker.gpus))} ({worker.role})",
         )
         if problem:
