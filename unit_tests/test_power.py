@@ -12,12 +12,23 @@ from production_test_framework.agentx.power import (
     PowerReadingUnavailable,
     PowerSampler,
     SudoRequired,
+    amd_power_limits,
     gpu_power_watts,
     server_power_watts,
 )
+from production_test_framework.gpus import AMD
 from production_test_framework.host import Host
-from production_test_framework.reporting.agentx import power_summary_rows
+from production_test_framework.reporting.power import power_summary_rows
 from production_test_framework.ssh import CommandResult
+
+AMD_POWER = """{"gpu_data": [
+  {"gpu": 0, "power": {"socket_power": {"value": 16, "unit": "W"}}},
+  {"gpu": 1, "power": {"socket_power": {"value": 210, "unit": "W"}}}
+]}"""
+AMD_LIMIT = """{"gpu_data": [
+  {"gpu": 0, "limit": {"ppt0": {"socket_power_limit": {"value": 300, "unit": "W"}}}},
+  {"gpu": 1, "limit": {"ppt0": {"socket_power_limit": "N/A"}}}
+]}"""
 
 DCMI_OUTPUT = """
     Instantaneous power reading:                   225 Watts
@@ -29,7 +40,12 @@ DCMI_OUTPUT = """
 
 
 def _patched(*results):
-    return patch("production_test_framework.agentx.power.run_command", side_effect=list(results))
+    return patch("production_test_framework.host.run_command", side_effect=list(results))
+
+
+def amd_power_limits_from(text: str) -> dict[int, float | None]:
+    with _patched(CommandResult(0, text, "")):
+        return amd_power_limits()
 
 
 class TestGpuPower:
@@ -42,6 +58,35 @@ class TestGpuPower:
             with pytest.raises(PowerReadingUnavailable) as exc:
                 gpu_power_watts()
         assert exc.value.command.startswith("nvidia-smi")
+
+    def test_reads_amd_socket_power_and_its_limit(self):
+        with _patched(CommandResult(0, AMD_POWER, ""), CommandResult(0, AMD_LIMIT, "")) as run:
+            assert gpu_power_watts(vendor=AMD) == [(16.0, 300.0), (210.0, None)]
+        assert run.call_args_list[0].args[0][:3] == ["amd-smi", "metric", "--power"]
+
+    def test_the_sampler_reads_its_vendors_gpus(self):
+        sampler = PowerSampler(vendor=AMD)
+        with _patched(CommandResult(0, AMD_LIMIT, ""), CommandResult(0, AMD_POWER, "")):
+            sampler._sample()
+        summary = sampler.stop()
+        assert (summary.gpu_count, summary.gpu_avg_w, summary.gpu_limit_w) == (2, 113, 300)
+
+    def test_the_sampler_reads_amd_caps_once(self):
+        sampler = PowerSampler(vendor=AMD)
+        with _patched(*(CommandResult(0, text, "") for text in (AMD_LIMIT, AMD_POWER, AMD_POWER))) as run:
+            sampler._sample()
+            sampler._sample()
+        assert [call.args[0][1] for call in run.call_args_list] == ["static", "metric", "metric"]
+        assert sampler.stop().samples == 2
+
+    def test_amd_draw_falls_back_to_the_average_when_socket_power_is_na(self):
+        power = '{"gpu_data": [{"gpu": 0, "power": {"socket_power": "N/A", "average_socket_power": "95 W"}}]}'
+        with _patched(CommandResult(0, power, ""), CommandResult(0, AMD_LIMIT, "")):
+            assert gpu_power_watts(vendor=AMD) == [(95.0, 300.0)]
+
+    def test_amd_cap_falls_back_past_na(self):
+        limit = '{"gpu_data": [{"gpu": 0, "limit": {"ppt0": {"socket_power_limit": "N/A"}, "max_power": 250}}]}'
+        assert amd_power_limits_from(limit) == {0: 250.0}
 
 
 class TestServerPower:
