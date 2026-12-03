@@ -1133,8 +1133,12 @@ class TestKubernetesClientWorkloadState:
 
     @staticmethod
     def _pods(*pods):
-        items = [{"metadata": {"uid": uid, "name": name}} for uid, name in pods]
-        return CommandResult(returncode=0, stdout=json.dumps({"items": items}), stderr="")
+        """A pod List; each pod is (uid, name) or (uid, name, phase)."""
+        items = [
+            {"metadata": {"uid": uid, "name": name}, "status": {"phase": rest[0] if rest else "Running"}}
+            for uid, name, *rest in pods
+        ]
+        return CommandResult(returncode=0, stdout=json.dumps({"kind": "List", "items": items}), stderr="")
 
     @classmethod
     def _workload_router(cls, pod_listings):
@@ -1157,14 +1161,73 @@ class TestKubernetesClientWorkloadState:
         assert selector == "app=mc,tier=api"
         assert mock_ssh.run_kubectl.call_args[0][0] == "get deployment mission-control -n mc -o json"
 
-    def test_workload_selector_reports_a_workload_without_match_labels(self, k8s_client, mock_ssh):
+    def test_workload_selector_reports_a_workload_without_a_selector(self, k8s_client, mock_ssh):
         mock_ssh.run_kubectl.return_value = CommandResult(returncode=0, stdout='{"spec": {}}', stderr="")
 
         selector, result = k8s_client.workload_selector("mc", "deployment", "mission-control")
 
         assert selector is None
         assert result.success is False
-        assert "matchLabels" in result.stderr
+        assert "empty selector" in result.stderr
+
+    def test_workload_selector_includes_match_expressions(self, k8s_client, mock_ssh):
+        expressions = [
+            {"key": "track", "operator": "In", "values": ["canary", "beta"]},
+            {"key": "env", "operator": "NotIn", "values": ["dev"]},
+            {"key": "managed", "operator": "Exists"},
+            {"key": "legacy", "operator": "DoesNotExist"},
+        ]
+        mock_ssh.run_kubectl.return_value = CommandResult(
+            returncode=0,
+            stdout=json.dumps({"spec": {"selector": {"matchLabels": {"app": "mc"}, "matchExpressions": expressions}}}),
+            stderr="",
+        )
+
+        selector, result = k8s_client.workload_selector("mc", "deployment", "mission-control")
+
+        assert result.success is True
+        assert selector == "app=mc,track in (canary,beta),env notin (dev),managed,!legacy"
+
+    def test_workload_selector_accepts_match_expressions_only(self, k8s_client, mock_ssh):
+        mock_ssh.run_kubectl.return_value = CommandResult(
+            returncode=0,
+            stdout=json.dumps(
+                {"spec": {"selector": {"matchExpressions": [{"key": "app", "operator": "In", "values": ["mc"]}]}}}
+            ),
+            stderr="",
+        )
+
+        assert k8s_client.workload_selector("mc", "statefulset", "mission-control")[0] == "app in (mc)"
+
+    def test_workload_selector_rejects_an_unknown_operator(self, k8s_client, mock_ssh):
+        mock_ssh.run_kubectl.return_value = CommandResult(
+            returncode=0,
+            stdout=json.dumps({"spec": {"selector": {"matchExpressions": [{"key": "app", "operator": "Gt"}]}}}),
+            stderr="",
+        )
+
+        selector, result = k8s_client.workload_selector("mc", "deployment", "mission-control")
+
+        assert selector is None
+        assert result.success is False
+        assert "'Gt'" in result.stderr
+
+    def test_workload_pods_quotes_a_set_based_selector(self, k8s_client, mock_ssh):
+        deployment = CommandResult(
+            returncode=0,
+            stdout=json.dumps(
+                {"spec": {"selector": {"matchExpressions": [{"key": "app", "operator": "In", "values": ["mc"]}]}}}
+            ),
+            stderr="",
+        )
+        mock_ssh.run_kubectl.side_effect = [deployment, self._pods(("uid-a", "mc-a"))]
+
+        pods, _ = k8s_client.workload_pods("mc", "deployment", "mission-control")
+
+        assert pods == {"uid-a": "mc-a"}
+        args = mock_ssh.run_kubectl.call_args[0][0]
+        assert args == "get pods -n mc -l 'app in (mc)' -o json"
+        assert shlex.split(args)[5] == "app in (mc)"
 
     def test_workload_pods_lists_pods_by_selector(self, k8s_client, mock_ssh):
         mock_ssh.run_kubectl.side_effect = self._workload_router([self._pods(("uid-a", "mc-a"), ("uid-b", "mc-b"))])
@@ -1182,8 +1245,32 @@ class TestKubernetesClientWorkloadState:
 
         pods, result = k8s_client.workload_pods("mc", "deployment", "mission-control")
 
-        assert pods == {}
+        assert pods is None
         assert result.stderr == "forbidden"
+
+    def test_workload_pods_reports_a_failed_selector_read_as_none(self, k8s_client, mock_ssh):
+        mock_ssh.run_kubectl.return_value = CommandResult(returncode=1, stdout="", stderr="NotFound")
+
+        pods, result = k8s_client.workload_pods("mc", "deployment", "mission-control")
+
+        assert pods is None
+        assert result.stderr == "NotFound"
+
+    def test_workload_pods_leaves_out_finished_pods(self, k8s_client, mock_ssh):
+        listing = self._pods(("uid-a", "mc-a"), ("uid-e", "mc-evicted", "Failed"), ("uid-d", "mc-done", "Succeeded"))
+        mock_ssh.run_kubectl.side_effect = self._workload_router([listing])
+
+        pods, _ = k8s_client.workload_pods("mc", "deployment", "mission-control")
+
+        assert pods == {"uid-a": "mc-a"}
+
+    def test_workload_selector_reports_a_null_spec(self, k8s_client, mock_ssh):
+        mock_ssh.run_kubectl.return_value = CommandResult(returncode=0, stdout='{"spec": null}', stderr="")
+
+        selector, result = k8s_client.workload_selector("mc", "deployment", "mission-control")
+
+        assert selector is None
+        assert result.success is False
 
     def test_wait_for_pods_gone_waits_until_the_old_uids_are_gone(self, k8s_client, mock_ssh):
         terminating = self._pods(("uid-old", "mc-old"), ("uid-new", "mc-new"))
@@ -1214,7 +1301,7 @@ class TestKubernetesClientWorkloadState:
         )
 
         assert result.success is False
-        assert "were not gone within 0s" in result.stderr
+        assert "were not gone within 0.05s" in result.stderr
         assert "still present: mc-old" in result.stderr
 
     def test_wait_for_pods_gone_keeps_retrying_a_failed_listing(self, k8s_client, mock_ssh):
@@ -1227,6 +1314,59 @@ class TestKubernetesClientWorkloadState:
 
         assert result.success is False
         assert "could not list pods: connection refused" in result.stderr
+
+    def test_wait_for_pods_gone_gets_only_the_recorded_pods_by_name(self, k8s_client, mock_ssh):
+        # --ignore-not-found prints nothing when none of the named pods exist.
+        mock_ssh.run_kubectl.side_effect = [CommandResult(returncode=0, stdout="", stderr="")]
+
+        result = k8s_client.wait_for_pods_gone(
+            "mc", "deployment", "mission-control", {"uid-b": "mc-b", "uid-a": "mc-a"}, timeout=1.0, interval=0.01
+        )
+
+        assert result.success is True
+        assert [c[0][0] for c in mock_ssh.run_kubectl.call_args_list] == [
+            "get pods -n mc mc-a mc-b --ignore-not-found -o json"
+        ]
+
+    def test_wait_for_pods_gone_reads_a_single_pod_object(self, k8s_client, mock_ssh):
+        # kubectl prints a bare Pod, not a List, when it is given one name.
+        pod = {"kind": "Pod", "metadata": {"uid": "uid-old", "name": "mc-old"}, "status": {"phase": "Running"}}
+        mock_ssh.run_kubectl.return_value = CommandResult(returncode=0, stdout=json.dumps(pod), stderr="")
+
+        result = k8s_client.wait_for_pods_gone(
+            "mc", "deployment", "mission-control", {"uid-old": "mc-old"}, timeout=0.05, interval=0.01
+        )
+
+        assert result.success is False
+        assert "still present: mc-old" in result.stderr
+
+    def test_wait_for_pods_gone_counts_a_failed_pod_as_gone(self, k8s_client, mock_ssh):
+        mock_ssh.run_kubectl.return_value = self._pods(("uid-old", "mc-old", "Failed"))
+
+        result = k8s_client.wait_for_pods_gone(
+            "mc", "deployment", "mission-control", {"uid-old": "mc-old"}, timeout=1.0, interval=0.01
+        )
+
+        assert result.success is True
+
+    def test_wait_for_pods_gone_fails_without_a_record_of_the_pods(self, k8s_client, mock_ssh):
+        result = k8s_client.wait_for_pods_gone("mc", "deployment", "mission-control", None)
+
+        assert result.success is False
+        assert "No record of the old pods" in result.stderr
+        mock_ssh.run_kubectl.assert_not_called()
+
+    def test_wait_for_pods_gone_still_sees_an_old_pod_outside_the_selector(self, k8s_client, mock_ssh):
+        # The old pod's labels no longer match the workload, but it still exists in the namespace.
+        relabelled = self._pods(("uid-old", "mc-old"), ("uid-new", "mc-new"))
+        mock_ssh.run_kubectl.return_value = relabelled
+
+        result = k8s_client.wait_for_pods_gone(
+            "mc", "deployment", "mission-control", {"uid-old": "mc-old"}, timeout=0.05, interval=0.01
+        )
+
+        assert result.success is False
+        assert "still present: mc-old" in result.stderr
 
     def test_wait_for_pods_gone_without_pods_returns_at_once(self, k8s_client, mock_ssh):
         result = k8s_client.wait_for_pods_gone("mc", "deployment", "mission-control", {})
@@ -1271,6 +1411,28 @@ class TestKubernetesClientWorkloadState:
         result = k8s_client.wait_for_service_endpoints("mc", "mission-control", timeout=1.0, interval=0.01)
 
         assert result.success is True
+
+    def test_wait_for_service_endpoints_waits_for_a_terminating_endpoint_to_leave(self, k8s_client, mock_ssh):
+        # publishNotReadyAddresses keeps a terminating pod's endpoint ready.
+        terminating = {
+            "addresses": ["10.0.0.1"],
+            "conditions": {"ready": True, "terminating": True},
+            "targetRef": {"uid": "uid-old", "name": "mc-old"},
+        }
+        new = {
+            "addresses": ["10.0.0.2"],
+            "conditions": {"ready": True},
+            "targetRef": {"uid": "uid-new", "name": "mc-new"},
+        }
+        mock_ssh.run_kubectl.return_value = CommandResult(
+            returncode=0, stdout=json.dumps({"items": [{"endpoints": [terminating, new]}]}), stderr=""
+        )
+
+        result = k8s_client.wait_for_service_endpoints("mc", "mission-control", timeout=0.05, interval=0.01)
+
+        assert result.success is False
+        assert "terminating endpoints: 10.0.0.1 (mc-old)" in result.stderr
+        assert "within 0.05s" in result.stderr
 
     def test_wait_for_service_endpoints_fails_with_no_endpoints(self, k8s_client, mock_ssh):
         mock_ssh.run_kubectl.return_value = CommandResult(returncode=0, stdout='{"items": []}', stderr="")

@@ -125,6 +125,35 @@ def _pod_field(pod: dict, path: str) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _pod_finished(pod: dict) -> bool:
+    """Whether a pod object has Succeeded or Failed, so it runs nothing and serves no traffic."""
+    return (pod.get("status") or {}).get("phase") in ("Succeeded", "Failed")
+
+
+def _label_selector(selector: dict) -> str:
+    """
+    A LabelSelector object (matchLabels and matchExpressions) as a kubectl -l string.
+
+    Raises ValueError for an empty selector or an unknown operator.
+    """
+    terms = [f"{key}={value}" for key, value in (selector.get("matchLabels") or {}).items()]
+    for expr in selector.get("matchExpressions") or []:
+        key, operator, values = expr["key"], expr["operator"], ",".join(expr.get("values") or [])
+        if operator == "In":
+            terms.append(f"{key} in ({values})")
+        elif operator == "NotIn":
+            terms.append(f"{key} notin ({values})")
+        elif operator == "Exists":
+            terms.append(key)
+        elif operator == "DoesNotExist":
+            terms.append(f"!{key}")
+        else:
+            raise ValueError(f"unknown matchExpressions operator {operator!r}")
+    if not terms:
+        raise ValueError("empty selector")
+    return ",".join(terms)
+
+
 class KubernetesClient:
     """
     High-level Kubernetes client.
@@ -535,7 +564,10 @@ class KubernetesClient:
 
     def workload_selector(self, namespace: str, kind: str, name: str) -> tuple[str | None, CommandResult]:
         """
-        Get a workload's spec.selector.matchLabels as a kubectl label selector, None when it cannot.
+        Get a workload's spec.selector as a kubectl label selector, None when it cannot.
+
+        Both matchLabels and matchExpressions are included. The result can hold spaces
+        and parentheses, so shell-quote it before it goes on a kubectl command line.
 
         Args:
             namespace: Namespace holding the workload.
@@ -545,18 +577,22 @@ class KubernetesClient:
         obj, result = self._get_json(f"get {kind} {name} -n {namespace} -o json")
         if obj is None:
             return None, result
-        labels = (obj.get("spec", {}).get("selector") or {}).get("matchLabels") or {}
-        if not labels:
+        try:
+            return _label_selector((obj.get("spec") or {}).get("selector") or {}), result
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
             return None, CommandResult(
                 returncode=-1,
                 stdout="",
-                stderr=f"{kind}/{name} in {namespace} has no spec.selector.matchLabels",
+                stderr=f"{kind}/{name} in {namespace} has no usable spec.selector: {e}",
             )
-        return ",".join(f"{key}={value}" for key, value in labels.items()), result
 
-    def workload_pods(self, namespace: str, kind: str, name: str) -> tuple[dict[str, str], CommandResult]:
+    def workload_pods(self, namespace: str, kind: str, name: str) -> tuple[dict[str, str] | None, CommandResult]:
         """
-        Get {pod uid: pod name} for every pod a workload selects, Terminating pods included.
+        Get {pod uid: pod name} for every live pod a workload selects, None when it cannot.
+
+        Terminating pods are included. Succeeded and Failed pods (Evicted, for example) are
+        left out: they serve no traffic, and the controller does not delete them when it
+        scales their ReplicaSet down, so a wait on them would never end.
 
         Record this before changing a workload, then pass it to wait_for_pods_gone() after
         the rollout. Rollout status alone returns while the old pods are still shutting down
@@ -569,18 +605,20 @@ class KubernetesClient:
         """
         selector, result = self.workload_selector(namespace, kind, name)
         if selector is None:
-            return {}, result
-        pods, result = self._get_json(f"get pods -n {namespace} -l {selector} -o json")
+            return None, result
+        pods, result = self._get_json(f"get pods -n {namespace} -l {shlex.quote(selector)} -o json")
         if pods is None:
-            return {}, result
-        return {pod["metadata"]["uid"]: pod["metadata"]["name"] for pod in pods.get("items", [])}, result
+            return None, result
+        return {
+            pod["metadata"]["uid"]: pod["metadata"]["name"] for pod in pods.get("items", []) if not _pod_finished(pod)
+        }, result
 
     def wait_for_pods_gone(
         self,
         namespace: str,
         kind: str,
         name: str,
-        pods: dict[str, str],
+        pods: dict[str, str] | None,
         *,
         timeout: float = POD_GONE_TIMEOUT_S,
         interval: float = POD_GONE_INTERVAL_S,
@@ -588,28 +626,48 @@ class KubernetesClient:
         """
         Wait until none of the given pods of a workload exist any more.
 
-        A pod that is still Terminating counts as present. Failures to list pods are
-        retried until the timeout; the failed result then names the last one.
+        A pod that is still Terminating counts as present; one that has Succeeded or
+        Failed counts as gone. The pods are looked up by name and matched by UID, not
+        through the workload, so the wait still works when the workload is deleted or its
+        selector changes, and an old pod that loses its labels still counts. Failures to
+        list pods are retried until the timeout; the failed result then names the last one.
 
         Args:
             namespace: Namespace holding the workload.
-            kind: One of deployment, statefulset or daemonset.
-            name: Workload name.
+            kind: One of deployment, statefulset or daemonset. Used only in the failure message.
+            name: Workload name. Used only in the failure message.
             pods: {pod uid: pod name}, as workload_pods() returns it. UIDs, not names, so a
-                StatefulSet pod that comes back under the same name counts as gone.
+                StatefulSet pod that comes back under the same name counts as gone. None,
+                which workload_pods() returns when it could not list the pods, fails at once
+                rather than pass a wait that checked nothing.
             timeout: Seconds to wait before the result reports failure.
             interval: Seconds between checks.
         """
+        if pods is None:
+            return CommandResult(
+                returncode=-1,
+                stdout="",
+                stderr=f"No record of the old pods of {kind}/{name} in {namespace} to wait for",
+            )
         if not pods:
             return CommandResult(returncode=0, stdout="", stderr="")
+        names = " ".join(shlex.quote(pod_name) for pod_name in sorted(set(pods.values())))
         last = "not checked"
 
         def gone() -> bool:
             nonlocal last
-            present, result = self.workload_pods(namespace, kind, name)
+            result = self._run_kubectl(f"get pods -n {namespace} {names} --ignore-not-found -o json")
             if not result.success:
                 last = f"could not list pods: {result.stderr.strip()}"
                 return False
+            try:
+                # Nothing when none of the pods exist, a Pod for one name, a List for several.
+                listing = json.loads(result.stdout) if result.stdout.strip() else {"items": []}
+            except json.JSONDecodeError as e:
+                last = f"could not parse pods: {e}"
+                return False
+            items = listing.get("items", []) if listing.get("kind", "List") == "List" else [listing]
+            present = {pod["metadata"]["uid"] for pod in items if not _pod_finished(pod)}
             left = sorted(pod_name for uid, pod_name in pods.items() if uid in present)
             last = f"still present: {', '.join(left)}" if left else "gone"
             return not left
@@ -619,7 +677,7 @@ class KubernetesClient:
         return CommandResult(
             returncode=-1,
             stdout="",
-            stderr=f"Old pods of {kind}/{name} in {namespace} were not gone within {timeout:.0f}s; {last}",
+            stderr=f"Old pods of {kind}/{name} in {namespace} were not gone within {timeout:g}s; {last}",
         )
 
     def wait_for_service_endpoints(
@@ -635,7 +693,9 @@ class KubernetesClient:
         Wait until a service routes only to ready pods, and to at least one.
 
         Reads the service's EndpointSlices. The wait ends when there is at least one
-        endpoint, every endpoint is ready, and none belongs to a pod in exclude_uids.
+        endpoint, every endpoint is ready and not terminating, and none belongs to a pod
+        in exclude_uids. Terminating is checked on its own because a service with
+        publishNotReadyAddresses keeps a terminating pod's endpoint ready.
         Pass the old pods' UIDs after a rollout so the wait does not end while an old pod
         is still listed.
 
@@ -666,8 +726,9 @@ class KubernetesClient:
                 for ep in endpoints
                 if (ep.get("targetRef") or {}).get("uid") in excluded
                 or (ep.get("conditions") or {}).get("ready") is False
+                or (ep.get("conditions") or {}).get("terminating") is True
             ]
-            last = f"old or not-ready endpoints: {', '.join(stale)}" if stale else "settled"
+            last = f"old, not-ready or terminating endpoints: {', '.join(stale)}" if stale else "settled"
             return not stale
 
         if poll_until(settled, timeout=timeout, interval=interval):
@@ -675,7 +736,7 @@ class KubernetesClient:
         return CommandResult(
             returncode=-1,
             stdout="",
-            stderr=f"svc/{service} in {namespace} did not route only to ready new pods within {timeout:.0f}s; {last}",
+            stderr=f"svc/{service} in {namespace} did not route only to ready new pods within {timeout:g}s; {last}",
         )
 
     def pod_report(
@@ -920,7 +981,7 @@ class KubernetesClient:
         selector = svc.get("spec", {}).get("selector") or {}
         if not selector:
             return f"svc/{service} in {namespace} has no selector, so there are no pods to report on"
-        return self.pod_report(namespace, ",".join(f"{key}={value}" for key, value in selector.items()))
+        return self.pod_report(namespace, _label_selector({"matchLabels": selector}))
 
     # -------------------------------------------------------------------------
     # Config and Secret Operations
