@@ -1121,6 +1121,178 @@ class TestKubernetesClientWorkloadState:
         assert "were not ready" in result.stderr
         assert pods == {"loki-write-0": ("uid-new", False)}
 
+    # -------------------------------------------------------------------------
+    # workload_selector, workload_pods, wait_for_pods_gone
+    # -------------------------------------------------------------------------
+
+    DEPLOYMENT = CommandResult(
+        returncode=0,
+        stdout=json.dumps({"spec": {"selector": {"matchLabels": {"app": "mc", "tier": "api"}}}}),
+        stderr="",
+    )
+
+    @staticmethod
+    def _pods(*pods):
+        items = [{"metadata": {"uid": uid, "name": name}} for uid, name in pods]
+        return CommandResult(returncode=0, stdout=json.dumps({"items": items}), stderr="")
+
+    @classmethod
+    def _workload_router(cls, pod_listings):
+        """Answer pod listings from a queue and the workload read with DEPLOYMENT."""
+        listings = iter(pod_listings)
+
+        def route(args, **kwargs):
+            if args.startswith("get pods"):
+                return next(listings)
+            return cls.DEPLOYMENT
+
+        return route
+
+    def test_workload_selector_joins_match_labels(self, k8s_client, mock_ssh):
+        mock_ssh.run_kubectl.return_value = self.DEPLOYMENT
+
+        selector, result = k8s_client.workload_selector("mc", "deployment", "mission-control")
+
+        assert result.success is True
+        assert selector == "app=mc,tier=api"
+        assert mock_ssh.run_kubectl.call_args[0][0] == "get deployment mission-control -n mc -o json"
+
+    def test_workload_selector_reports_a_workload_without_match_labels(self, k8s_client, mock_ssh):
+        mock_ssh.run_kubectl.return_value = CommandResult(returncode=0, stdout='{"spec": {}}', stderr="")
+
+        selector, result = k8s_client.workload_selector("mc", "deployment", "mission-control")
+
+        assert selector is None
+        assert result.success is False
+        assert "matchLabels" in result.stderr
+
+    def test_workload_pods_lists_pods_by_selector(self, k8s_client, mock_ssh):
+        mock_ssh.run_kubectl.side_effect = self._workload_router([self._pods(("uid-a", "mc-a"), ("uid-b", "mc-b"))])
+
+        pods, result = k8s_client.workload_pods("mc", "deployment", "mission-control")
+
+        assert result.success is True
+        assert pods == {"uid-a": "mc-a", "uid-b": "mc-b"}
+        assert mock_ssh.run_kubectl.call_args[0][0] == "get pods -n mc -l app=mc,tier=api -o json"
+
+    def test_workload_pods_reports_a_failed_listing(self, k8s_client, mock_ssh):
+        mock_ssh.run_kubectl.side_effect = self._workload_router(
+            [CommandResult(returncode=1, stdout="", stderr="forbidden")]
+        )
+
+        pods, result = k8s_client.workload_pods("mc", "deployment", "mission-control")
+
+        assert pods == {}
+        assert result.stderr == "forbidden"
+
+    def test_wait_for_pods_gone_waits_until_the_old_uids_are_gone(self, k8s_client, mock_ssh):
+        terminating = self._pods(("uid-old", "mc-old"), ("uid-new", "mc-new"))
+        replaced = self._pods(("uid-new", "mc-new"))
+        mock_ssh.run_kubectl.side_effect = self._workload_router([terminating, terminating, replaced])
+
+        result = k8s_client.wait_for_pods_gone(
+            "mc", "deployment", "mission-control", {"uid-old": "mc-old"}, timeout=1.0, interval=0.01
+        )
+
+        assert result.success is True
+
+    def test_wait_for_pods_gone_matches_by_uid_not_name(self, k8s_client, mock_ssh):
+        mock_ssh.run_kubectl.side_effect = self._workload_router([self._pods(("uid-new", "mc-0"))])
+
+        result = k8s_client.wait_for_pods_gone(
+            "mc", "statefulset", "mission-control", {"uid-old": "mc-0"}, timeout=1.0, interval=0.01
+        )
+
+        assert result.success is True
+
+    def test_wait_for_pods_gone_fails_after_the_timeout(self, k8s_client, mock_ssh):
+        stuck = self._pods(("uid-old", "mc-old"), ("uid-new", "mc-new"))
+        mock_ssh.run_kubectl.side_effect = self._workload_router([stuck] * 50)
+
+        result = k8s_client.wait_for_pods_gone(
+            "mc", "deployment", "mission-control", {"uid-old": "mc-old"}, timeout=0.05, interval=0.01
+        )
+
+        assert result.success is False
+        assert "were not gone within 0s" in result.stderr
+        assert "still present: mc-old" in result.stderr
+
+    def test_wait_for_pods_gone_keeps_retrying_a_failed_listing(self, k8s_client, mock_ssh):
+        failed = CommandResult(returncode=1, stdout="", stderr="connection refused")
+        mock_ssh.run_kubectl.side_effect = self._workload_router([failed] * 50)
+
+        result = k8s_client.wait_for_pods_gone(
+            "mc", "deployment", "mission-control", {"uid-old": "mc-old"}, timeout=0.05, interval=0.01
+        )
+
+        assert result.success is False
+        assert "could not list pods: connection refused" in result.stderr
+
+    def test_wait_for_pods_gone_without_pods_returns_at_once(self, k8s_client, mock_ssh):
+        result = k8s_client.wait_for_pods_gone("mc", "deployment", "mission-control", {})
+
+        assert result.success is True
+        mock_ssh.run_kubectl.assert_not_called()
+
+    # -------------------------------------------------------------------------
+    # wait_for_service_endpoints
+    # -------------------------------------------------------------------------
+
+    @staticmethod
+    def _slices(*endpoints):
+        items = [
+            {
+                "endpoints": [
+                    {"addresses": [address], "conditions": {"ready": ready}, "targetRef": {"uid": uid, "name": name}}
+                    for address, uid, name, ready in endpoints
+                ]
+            }
+        ]
+        return CommandResult(returncode=0, stdout=json.dumps({"items": items}), stderr="")
+
+    def test_wait_for_service_endpoints_waits_for_the_old_pod_to_leave(self, k8s_client, mock_ssh):
+        both = self._slices(("10.0.0.1", "uid-old", "mc-old", True), ("10.0.0.2", "uid-new", "mc-new", True))
+        new_only = self._slices(("10.0.0.2", "uid-new", "mc-new", True))
+        mock_ssh.run_kubectl.side_effect = [both, new_only]
+
+        result = k8s_client.wait_for_service_endpoints(
+            "mc", "mission-control", exclude_uids={"uid-old"}, timeout=1.0, interval=0.01
+        )
+
+        assert result.success is True
+        assert mock_ssh.run_kubectl.call_count == 2
+        assert "kubernetes.io/service-name=mission-control" in mock_ssh.run_kubectl.call_args[0][0]
+
+    def test_wait_for_service_endpoints_waits_for_readiness(self, k8s_client, mock_ssh):
+        starting = self._slices(("10.0.0.2", "uid-new", "mc-new", False))
+        ready = self._slices(("10.0.0.2", "uid-new", "mc-new", True))
+        mock_ssh.run_kubectl.side_effect = [starting, ready]
+
+        result = k8s_client.wait_for_service_endpoints("mc", "mission-control", timeout=1.0, interval=0.01)
+
+        assert result.success is True
+
+    def test_wait_for_service_endpoints_fails_with_no_endpoints(self, k8s_client, mock_ssh):
+        mock_ssh.run_kubectl.return_value = CommandResult(returncode=0, stdout='{"items": []}', stderr="")
+
+        result = k8s_client.wait_for_service_endpoints("mc", "mission-control", timeout=0.05, interval=0.01)
+
+        assert result.success is False
+        assert "no endpoints" in result.stderr
+
+    def test_wait_for_service_endpoints_names_the_stale_endpoint_on_timeout(self, k8s_client, mock_ssh):
+        mock_ssh.run_kubectl.return_value = self._slices(
+            ("10.0.0.1", "uid-old", "mc-old", True), ("10.0.0.2", "uid-new", "mc-new", True)
+        )
+
+        result = k8s_client.wait_for_service_endpoints(
+            "mc", "mission-control", exclude_uids={"uid-old"}, timeout=0.05, interval=0.01
+        )
+
+        assert result.success is False
+        assert "10.0.0.1 (mc-old)" in result.stderr
+        assert "10.0.0.2" not in result.stderr
+
 
 class TestKubernetesClientLocalhost:
     """KubernetesClient uses local kubectl when host is loopback."""
