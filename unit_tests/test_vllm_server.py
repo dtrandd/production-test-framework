@@ -258,3 +258,21 @@ class TestDeployment:
         )
         with pytest.raises(VllmError, match=r"exited; its log is .*\.log:\nCUDA OOM"):
             _deployment(host, aggregated_workers(8080, 1), log_dir=tmp_path, startup_timeout=0.1).start()
+
+    def test_a_kv_cache_too_small_for_one_request_says_what_to_change(self, tmp_path, serving):
+        log = (
+            "Model loading took 8.81 GiB memory\nValueError: To serve at least one request with the models's max "
+            "seq len (65536), (4.5 GiB KV cache is needed, which is larger than the available KV cache memory "
+            "(4.46 GiB). Based on the available memory, the estimated maximum model length is 64976."
+        )
+        serving.return_value = False
+        host = FakeHost(
+            replies={
+                "docker inspect": CommandResult(0, "false", ""),
+                "docker logs": CommandResult(0, log, ""),
+                "nvidia-smi": CommandResult(0, "0, NVIDIA RTX PRO 2000, 16311", ""),
+            }
+        )
+        with pytest.raises(VllmError, match=r"exited; its log is .*\.log\.\nvLLM had 4\.46 GiB") as raised:
+            _deployment(host, aggregated_workers(8080, 1), log_dir=tmp_path, startup_timeout=0.1).start()
+        assert "max_model_len: 64976" in str(raised.value)
