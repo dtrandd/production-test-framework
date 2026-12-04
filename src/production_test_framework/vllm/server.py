@@ -27,7 +27,14 @@ from ..gpus import AMD, GPU_VENDORS, NVIDIA, AmdSmiError, GpuVendor, amd_smi_jso
 from ..helper import poll_until
 from ..host import Host
 from ..workload.inferencex_workload import benchmark_option_argv
-from .model_fit import disk_shortfall, gpu_shortfall, model_footprint, rope_override_problem
+from .model_fit import (
+    disk_shortfall,
+    gpu_overhead_bytes,
+    gpu_shortfall,
+    kv_cache_advice,
+    model_footprint,
+    rope_override_problem,
+)
 
 __all__ = [
     "AMD",
@@ -380,6 +387,10 @@ def check_model_fits(
     max_model_len = args.get("max_model_len") or (footprint.config.get("text_config") or footprint.config).get(
         "max_position_embeddings"
     )
+    try:
+        overhead = gpu_overhead_bytes()
+    except ValueError as exc:
+        raise VllmError(str(exc)) from exc
     for worker in workers if max_model_len else []:
         problem = gpu_shortfall(
             footprint,
@@ -387,6 +398,8 @@ def check_model_fits(
             tensor_parallel=len(worker.gpus),
             memory_utilization=float(args.get("gpu_memory_utilization") or VLLM_MEMORY_UTILIZATION),
             max_model_len=int(max_model_len),
+            kv_cache_dtype=args.get("kv_cache_dtype"),
+            overhead_bytes=overhead,
             worker=f"GPU {', '.join(map(str, worker.gpus))} ({worker.role})",
         )
         if problem:
@@ -512,7 +525,7 @@ class VllmDeployment:
             flags += ["--entrypoint", "/bin/bash"]
             self._run_container(name, flags, self.image, ["-c", shlex.join(argv)])
         for name, worker in zip(self.worker_containers, self.workers, strict=True):
-            self._wait_until_serving(name, worker.url)
+            self._wait_until_serving(name, worker.url, worker.gpus)
 
         if self.disaggregated:
             check_image_fits(self.host, self.router_image)
@@ -584,7 +597,25 @@ class VllmDeployment:
         probe = f"http://localhost:{urlparse(url).port}/v1/models"
         return self.host.run(["curl", "--silent", "--fail", "--max-time", "10", "--output", "/dev/null", probe]).success
 
-    def _wait_until_serving(self, name: str, url: str) -> None:
+    def _kv_cache_advice(self, log: str, gpus: tuple[int, ...]) -> str | None:
+        """:func:`kv_cache_advice` for a worker on *gpus* whose *log* ends in vLLM refusing to start."""
+        if not gpus or "KV cache is needed" not in log:
+            return None
+        try:
+            memory = gpu_memory(self.host)
+            overhead = gpu_overhead_bytes()
+        except VllmError, ValueError:
+            return None
+        if any(gpu not in memory for gpu in gpus):
+            return None
+        return kv_cache_advice(
+            log,
+            gpu_bytes=min(memory[gpu] for gpu in gpus),
+            memory_utilization=float(self.args.get("gpu_memory_utilization") or VLLM_MEMORY_UTILIZATION),
+            overhead_bytes=overhead,
+        )
+
+    def _wait_until_serving(self, name: str, url: str, gpus: tuple[int, ...] = ()) -> None:
         poll_until(lambda: serves(url) or not self._running(name), timeout=self.startup_timeout, interval=POLL_INTERVAL)
         if serves(url):
             return
@@ -595,5 +626,8 @@ class VllmDeployment:
                 "firewall, or run the test on that host"
             )
         log = self._save_log(name)
-        tail = "\n".join(log.read_text(encoding="utf-8").splitlines()[-20:])
+        text = log.read_text(encoding="utf-8")
+        if advice := self._kv_cache_advice(text, gpus):
+            raise VllmError(f"{name} {state}; its log is {log}.\n{advice}")
+        tail = "\n".join(text.splitlines()[-20:])
         raise VllmError(f"{name} {state}; its log is {log}:\n{tail}")
