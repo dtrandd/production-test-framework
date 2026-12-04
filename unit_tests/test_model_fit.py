@@ -163,6 +163,17 @@ class TestShortfalls:
         assert "for the KV cache" in shortfall(None)
         assert shortfall("fp8") is None
 
+    def test_overhead_leaves_too_little_for_a_request_that_only_just_fits_beside_the_weights(self, footprint):
+        message = gpu_shortfall(
+            footprint,
+            gpu_bytes=16 * GIB,
+            tensor_parallel=1,
+            memory_utilization=0.9,
+            max_model_len=65536,
+            kv_cache_dtype="fp8",
+        )
+        assert "for the KV cache, but one 65,536-token request needs" in message
+
     def test_room_for_weights_and_one_full_request(self, footprint):
         assert (
             gpu_shortfall(footprint, gpu_bytes=16 * GIB, tensor_parallel=2, memory_utilization=0.9, max_model_len=65536)

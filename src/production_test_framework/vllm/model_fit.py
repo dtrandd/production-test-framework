@@ -48,8 +48,8 @@ WEIGHT_PATTERNS = ("*.safetensors", "*.bin", "*.pt")
 OTHER_PATTERNS = ("*.json", "*.model", "*.txt", "*.jinja", "*.tiktoken")
 
 #: Memory vLLM's own allocations take on each GPU besides weights and KV cache: activations
-#: and buffers, with --enforce-eager.
-GPU_OVERHEAD_BYTES = int(0.5 * GIB)
+#: and buffers, with --enforce-eager. An 8B model at TP=1 takes about 1 GiB.
+GPU_OVERHEAD_BYTES = int(1 * GIB)
 
 _DTYPE_BYTES = {"float32": 4, "float16": 2, "bfloat16": 2, "fp8": 1}
 
