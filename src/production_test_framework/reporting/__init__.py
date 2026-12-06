@@ -57,7 +57,7 @@ from .formatting import (
     render_table_markdown,
 )
 from .mlperf import report_mlperf_configuration, report_mlperf_result
-from .power import power_summary_rows, report_power
+from .power import gpu_activity_figure, power_summary_rows, report_power
 from .report import DEFAULT_TITLE, Reporter
 from .report_plugin import ReportPlugin
 from .workload import report_workload_result, traffic_shape, workload_label
@@ -83,6 +83,7 @@ __all__ = [
     "format_number",
     "format_value",
     "git_rows",
+    "gpu_activity_figure",
     "gpu_rows",
     "load_logo",
     "power_summary_rows",

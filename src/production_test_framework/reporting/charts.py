@@ -9,7 +9,7 @@ from collections.abc import Callable
 
 from .formatting import format_number
 
-__all__ = ["latency_percentile_figure", "scatter_figure"]
+__all__ = ["latency_percentile_figure", "scatter_figure", "timeline_figure"]
 
 LATENCY_FAMILIES = (
     ("ttft", "TTFT", "time to first token"),
@@ -241,3 +241,66 @@ def scatter_figure(
     kinds = {current for panel in panels for *_, current in panel[3]}
     entries = [(name, current) for name, current in ((legend[0], True), (legend[1], False)) if current in kinds]
     return f"{_scatter_legend(entries)}<div class='charts'>{''.join(drawn)}</div>"
+
+
+_LINE_W = 360
+_LINE_H = 180
+_LINE_PAD = (44, 12, 10, 30)  # left, right, top, bottom
+
+
+def _timeline_panel(title: str, unit: str, lines: list[tuple[str, list[tuple[float, float]]]], y_top: float) -> str:
+    left, right, top, bottom = _LINE_PAD
+    width, height = _LINE_W - left - right, _LINE_H - top - bottom
+    end = max(x for _, points in lines for x, _ in points) or 1.0
+    top_value = max([y_top, *(y for _, points in lines for _, y in points)]) or 1.0
+
+    def path(points: list[tuple[float, float]]) -> str:
+        return " ".join(f"{left + x / end * width:.1f},{top + height - y / top_value * height:.1f}" for x, y in points)
+
+    *gpus, (mean_label, mean) = lines
+    marks = [
+        f"<polyline class='cs1' points='{path(points)}'><title>{html.escape(label)}</title></polyline>"
+        for label, points in gpus
+    ]
+    marks.append(f"<polyline class='cs4' points='{path(mean)}'><title>{html.escape(mean_label)}</title></polyline>")
+    base = top + height
+    minutes = html.escape(format_number(end / 60, significant=2))
+    axes = (
+        f"<line class='ca' x1='{left}' y1='{base}' x2='{left + width}' y2='{base}'/>"
+        f"<line class='ca' x1='{left}' y1='{top}' x2='{left}' y2='{base}'/>"
+        f"<text class='cl' x='{left - 4}' y='{top}'>{html.escape(format_number(top_value, significant=3))}</text>"
+        f"<text class='cl' x='{left - 4}' y='{base}'>0</text>"
+        f"<text class='cv' x='{left}' y='{base + 12}'>0</text>"
+        f"<text class='cl' x='{left + width}' y='{base + 12}'>{minutes}</text>"
+        f"<text class='cv' x='{left + width / 2}' y='{base + 24}' text-anchor='middle'>minutes into the run</text>"
+    )
+    return (
+        "<figure class='chart'>"
+        f"<figcaption class='above'><b>{html.escape(title)}</b> ({html.escape(unit)})</figcaption>"
+        f"<svg viewBox='0 0 {_LINE_W} {_LINE_H}' role='img' aria-label='{html.escape(title)} over the run'>"
+        f"{axes}{''.join(marks)}</svg>"
+        "</figure>"
+    )
+
+
+def _timeline_legend() -> str:
+    marks = (
+        "<line class='cs1' x1='2' y1='9' x2='22' y2='9'/><text class='cv' x='28' y='9'>each GPU</text>"
+        "<line class='cs4' x1='96' y1='9' x2='116' y2='9'/><text class='cv' x='122' y='9'>mean of the GPUs</text>"
+    )
+    # Drawn 1.4x so its text matches the panels' scaled-up labels, as the scatter legend is.
+    size = "viewBox='0 0 230 18' style='width:322px'"
+    return f"<div class='chart'><svg {size} role='img' aria-label='legend'>{marks}</svg></div>"
+
+
+def timeline_figure(panels: list[tuple[str, str, list[tuple[str, list[tuple[float, float]]]], float]]) -> str:
+    """
+    Line charts over a run, one per ``(title, unit, lines, y_top)`` panel, under a legend. *lines*
+    are ``(label, [(seconds, value)])``: each GPU's, drawn thin, then their mean, drawn bold. The
+    y axis runs from 0 to *y_top* or the highest value. Panels with fewer than two points in their
+    mean are left out, and "" is returned when none remain.
+    """
+    drawn = [_timeline_panel(*panel) for panel in panels if panel[2] and len(panel[2][-1][1]) >= 2]
+    if not drawn:
+        return ""
+    return f"{_timeline_legend()}<div class='charts'>{''.join(drawn)}</div>"

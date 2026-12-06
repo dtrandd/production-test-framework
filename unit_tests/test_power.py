@@ -9,21 +9,30 @@ import pytest
 
 from production_test_framework.agentx.power import (
     NEEDS_SUDO,
+    GpuReading,
+    GpuSample,
     PowerReadingUnavailable,
     PowerSampler,
+    PowerSummary,
     SudoRequired,
     amd_power_limits,
     gpu_power_watts,
+    gpu_readings,
     server_power_watts,
 )
 from production_test_framework.gpus import AMD
 from production_test_framework.host import Host
-from production_test_framework.reporting.power import power_summary_rows
+from production_test_framework.reporting.power import gpu_activity_figure, power_summary_rows, report_power
 from production_test_framework.ssh import CommandResult
 
 AMD_POWER = """{"gpu_data": [
   {"gpu": 0, "power": {"socket_power": {"value": 16, "unit": "W"}}},
   {"gpu": 1, "power": {"socket_power": {"value": 210, "unit": "W"}}}
+]}"""
+AMD_METRIC = """{"gpu_data": [
+  {"gpu": 0, "power": {"socket_power": {"value": 163, "unit": "W"}},
+   "usage": {"gfx_activity": {"value": 100, "unit": "%"}, "umc_activity": {"value": 32, "unit": "%"}}},
+  {"gpu": 1, "power": {"socket_power": {"value": 40, "unit": "W"}}, "usage": {"gfx_activity": "N/A"}}
 ]}"""
 AMD_LIMIT = """{"gpu_data": [
   {"gpu": 0, "limit": {"ppt0": {"socket_power_limit": {"value": 300, "unit": "W"}}}},
@@ -124,9 +133,9 @@ class TestPowerSampler:
     def test_summarises_gpu_and_server_samples(self):
         sampler = PowerSampler(server=True)
         with _patched(
-            CommandResult(0, "10, 70\n20, 70", ""),
+            CommandResult(0, "0, 10, 70, 50, 5\n1, 20, 70, 70, 15", ""),
             CommandResult(0, DCMI_OUTPUT, ""),
-            CommandResult(0, "30, 70\n40, 70", ""),
+            CommandResult(0, "0, 30, 70, 90, 25\n1, 40, 70, 100, 35", ""),
             CommandResult(
                 0,
                 DCMI_OUTPUT.replace(
@@ -142,11 +151,13 @@ class TestPowerSampler:
         assert (summary.samples, summary.gpu_count, summary.gpu_limit_w) == (2, 2, 70)
         assert (summary.gpu_avg_w, summary.gpu_max_w) == (25, 35)
         assert (summary.server_avg_w, summary.server_max_w) == (250, 275)
+        assert (summary.gpu_busy_avg_pct, summary.gpu_busy_max_pct, summary.gpu_memory_busy_avg_pct) == (77.5, 95, 20)
+        assert [sample.gpus[1].busy_pct for sample in summary.timeline] == [70, 100]
         assert summary.errors == []
 
     def test_samples_the_given_host(self):
         sampler = PowerSampler(host=Host("gpu-node"))
-        with _patched(CommandResult(0, "10, 70", "")) as run:
+        with _patched(CommandResult(0, "0, 10, 70, 0, 0", "")) as run:
             sampler._sample()
         assert run.call_args.args[0][0] == "ssh"
         assert sampler.stop().gpu_avg_w == 10
@@ -154,7 +165,8 @@ class TestPowerSampler:
     def test_errors_are_recorded_once(self):
         sampler = PowerSampler(server=True)
         failure = CommandResult(1, "", "sudo: a password is required")
-        with _patched(CommandResult(0, "10, 70", ""), failure, CommandResult(0, "10, 70", ""), failure):
+        reading = CommandResult(0, "0, 10, 70, 0, 0", "")
+        with _patched(reading, failure, reading, failure):
             sampler._sample()
             sampler._sample()
         summary = sampler.stop()
@@ -168,3 +180,72 @@ class TestPowerSampler:
     def test_rows_say_why_server_power_was_not_measured(self):
         rows = {row[0]: row[1] for row in power_summary_rows(PowerSampler(server_unavailable=NEEDS_SUDO).stop())}
         assert rows["server wall power mean"] == rows["server wall power max"] == "need sudo privileges"
+
+
+class TestGpuReadings:
+    def test_nvidia_reads_power_and_activity_per_gpu(self):
+        with _patched(CommandResult(0, "0, 61.2, 70.00, 98, 41\n1, 5.03, 70.00, [N/A], [N/A]", "")):
+            assert gpu_readings() == [GpuReading(0, 61.2, 70.0, 98.0, 41.0), GpuReading(1, 5.03, 70.0, None, None)]
+
+    def test_amd_reads_gfx_and_memory_activity(self):
+        with _patched(CommandResult(0, AMD_METRIC, ""), CommandResult(0, AMD_LIMIT, "")) as run:
+            readings = gpu_readings(vendor=AMD)
+        assert readings == [GpuReading(0, 163.0, 300.0, 100.0, 32.0), GpuReading(1, 40.0, None, None, None)]
+        assert {"--power", "--usage"} <= set(run.call_args_list[0].args[0])
+
+    def test_no_gpus_listed(self):
+        with _patched(CommandResult(0, "", "")):
+            with pytest.raises(PowerReadingUnavailable, match="reported no GPUs"):
+                gpu_readings()
+
+
+def _summary(*samples: tuple[float, list[GpuReading]], limit: float | None = 300.0) -> PowerSummary:
+    return PowerSummary(gpu_limit_w=limit, timeline=[GpuSample(seconds, tuple(gpus)) for seconds, gpus in samples])
+
+
+class TestGpuActivityReport:
+    def test_rows_add_busy_and_memory_busy(self):
+        rows = {row[0]: row[1:] for row in power_summary_rows(PowerSummary(gpu_busy_avg_pct=77.5, gpu_busy_max_pct=95))}
+        assert rows["GPU busy mean"] == ["77.5", "%"]
+        assert rows["GPU memory busy mean"] == ["not measured", "%"]
+
+    def test_figure_draws_each_gpu_and_their_mean(self):
+        figure = gpu_activity_figure(
+            _summary(
+                (0.0, [GpuReading(0, 100.0, 300.0, 90.0, 30.0), GpuReading(1, 50.0, 300.0, 10.0, 10.0)]),
+                (60.0, [GpuReading(0, 120.0, 300.0, 100.0, 40.0), GpuReading(1, 60.0, 300.0, 20.0, 20.0)]),
+            )
+        )
+        assert figure.count("<figure") == 3
+        assert figure.count("class='cs1'") == 3 * 2 + 1, "two GPU lines per panel, plus the legend's"
+        assert "<title>GPU 1</title>" in figure and "<title>mean of the GPUs</title>" in figure
+        assert ">300<" in figure, "the power axis runs to the GPUs' cap"
+
+    def test_a_measure_no_gpu_reports_is_left_out(self):
+        figure = gpu_activity_figure(
+            _summary((0.0, [GpuReading(0, 100.0, busy_pct=50.0)]), (5.0, [GpuReading(0, 110.0, busy_pct=60.0)]))
+        )
+        assert "GPU busy" in figure and "GPU memory busy" not in figure
+
+    def test_no_figure_from_one_sample(self):
+        assert gpu_activity_figure(_summary((0.0, [GpuReading(0, 100.0, busy_pct=50.0)]))) == ""
+
+    def test_report_power_adds_the_figure_and_says_what_busy_means(self):
+        class Reporter:
+            def __init__(self):
+                self.calls = []
+
+            def table(self, *args, **kwargs):
+                self.calls.append(("table", kwargs["title"]))
+
+            def figure(self, markup, *, title=""):
+                self.calls.append(("figure", title))
+
+            def note(self, text):
+                self.calls.append(("note", text[:4]))
+
+        reporter = Reporter()
+        report_power(
+            reporter, _summary((0.0, [GpuReading(0, 1.0, busy_pct=1.0)]), (5.0, [GpuReading(0, 2.0, busy_pct=2.0)]))
+        )
+        assert reporter.calls == [("table", "Measured power"), ("figure", "GPU activity"), ("note", "Busy")]

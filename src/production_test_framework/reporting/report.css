@@ -66,6 +66,9 @@ a.top { color:var(--muted); font-size:.8rem; text-decoration:none; }
 .chart .ca { stroke:var(--rule); stroke-width:1; }
 .chart .cb0 { fill:var(--c0); } .chart .cb1 { fill:var(--c1); } .chart .cb2 { fill:var(--c2); }
 .chart .cb3 { fill:var(--c3); } .chart .cb4 { fill:var(--c4); }
+.chart .cs1 { fill:none; stroke:var(--c1); stroke-width:1; stroke-opacity:.55; }
+.chart .cs4 { fill:none; stroke:var(--c4); stroke-width:2; stroke-linejoin:round; }
+@media (prefers-color-scheme: dark) { .chart .cs1 { stroke:var(--c3); } .chart .cs4 { stroke:var(--c0); } }
 @media (max-width:640px) {
   body { padding:1.25rem 1rem; }
   header.masthead .logo svg, header.masthead .logo img { height:34px; }

@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
 # Copyright (c) 2026 Delos Data, Inc.
 """
-Power readings on this host: per-GPU power from ``nvidia-smi`` or ``amd-smi``, which need no
-privileges, and whole-server wall power from the BMC through ``ipmitool``, which needs root.
+Power readings on this host: per-GPU power and activity from ``nvidia-smi`` or ``amd-smi``, which
+need no privileges, and whole-server wall power from the BMC through ``ipmitool``, which needs root.
 """
 
 import re
 import shlex
 import statistics
 import threading
+import time
 from dataclasses import dataclass, field
 
 from ..gpus import AMD, NVIDIA, AmdSmiError, GpuVendor, amd_smi_json, amd_smi_number
@@ -16,21 +17,34 @@ from ..host import Host
 
 __all__ = [
     "AMD_GPU_LIMIT_ARGS",
+    "AMD_GPU_METRIC_ARGS",
     "AMD_GPU_POWER_ARGS",
     "GPU_POWER_COMMAND",
+    "GPU_READING_COMMAND",
     "NEEDS_SUDO",
     "SERVER_POWER_COMMAND",
+    "GpuReading",
+    "GpuSample",
     "PowerReadingUnavailable",
     "PowerSampler",
     "PowerSummary",
     "SudoRequired",
     "amd_power_limits",
     "gpu_power_watts",
+    "gpu_readings",
     "server_power_watts",
 ]
 
 GPU_POWER_COMMAND = ("nvidia-smi", "--query-gpu=power.draw,power.limit", "--format=csv,noheader,nounits")
+#: utilization.gpu and utilization.memory: the share of the last sample period a kernel ran, and
+#: device memory was read or written.
+GPU_READING_COMMAND = (
+    "nvidia-smi",
+    "--query-gpu=index,power.draw,power.limit,utilization.gpu,utilization.memory",
+    "--format=csv,noheader,nounits",
+)
 AMD_GPU_POWER_ARGS = ("metric", "--power")
+AMD_GPU_METRIC_ARGS = ("metric", "--power", "--usage")
 AMD_GPU_LIMIT_ARGS = ("static", "--limit")
 SERVER_POWER_COMMAND = ("sudo", "ipmitool", "dcmi", "power", "reading")
 
@@ -50,6 +64,28 @@ class PowerReadingUnavailable(RuntimeError):
 
 class SudoRequired(PowerReadingUnavailable):
     """The reading needs root, and sudo would not run without a password."""
+
+
+@dataclass(frozen=True)
+class GpuReading:
+    """
+    One GPU at one moment: power and its cap in watts, the % of time it was running a kernel
+    (busy), and the % of time its memory was read or written; None where the tool reports none.
+    """
+
+    index: int
+    power_w: float | None = None
+    limit_w: float | None = None
+    busy_pct: float | None = None
+    memory_busy_pct: float | None = None
+
+
+@dataclass(frozen=True)
+class GpuSample:
+    """Every GPU's reading at *seconds* after the sampler started."""
+
+    seconds: float
+    gpus: tuple[GpuReading, ...]
 
 
 def gpu_power_watts(
@@ -74,6 +110,55 @@ def gpu_power_watts(
         readings.append((draw, limit))
     if not readings:
         raise PowerReadingUnavailable(command, "reported no GPU power")
+    return readings
+
+
+def _number(value: str) -> float | None:
+    try:
+        return float(value)
+    except ValueError:
+        return None
+
+
+def gpu_readings(
+    host: Host | None = None, vendor: GpuVendor = NVIDIA, amd_limits: dict[int, float | None] | None = None
+) -> list[GpuReading]:
+    """Each of *vendor*'s GPUs on *host*, else this machine, read once; see :func:`gpu_power_watts`."""
+    if vendor is AMD:
+        return _amd_readings(host, amd_limits)
+    command = shlex.join(GPU_READING_COMMAND)
+    result = (host or Host()).run(GPU_READING_COMMAND, timeout=15)
+    if not result.success:
+        raise PowerReadingUnavailable(command, result.stderr or f"exit status {result.returncode}")
+    readings = []
+    for line in result.stdout.splitlines():
+        values = [value.strip() for value in line.split(",")]
+        if len(values) != 5 or not values[0].isdigit():
+            continue
+        readings.append(GpuReading(int(values[0]), *(_number(value) for value in values[1:])))
+    if not readings:
+        raise PowerReadingUnavailable(command, "reported no GPUs")
+    return readings
+
+
+def _amd_readings(host: Host | None, limits: dict[int, float | None] | None) -> list[GpuReading]:
+    metrics = _amd_json(AMD_GPU_METRIC_ARGS, host)
+    if limits is None:
+        limits = amd_power_limits(host)
+    readings = []
+    for index, entry in sorted(metrics.items()):
+        power, usage = entry.get("power") or {}, entry.get("usage") or {}
+        readings.append(
+            GpuReading(
+                index,
+                _first_number(power.get("socket_power"), power.get("average_socket_power")),
+                limits.get(index),
+                _first_number(usage.get("gfx_activity")),
+                _first_number(usage.get("umc_activity")),
+            )
+        )
+    if not readings:
+        raise PowerReadingUnavailable(shlex.join(("amd-smi", *AMD_GPU_METRIC_ARGS)), "reported no GPUs")
     return readings
 
 
@@ -131,24 +216,36 @@ def server_power_watts(host: Host | None = None) -> float:
     return float(match.group(1))
 
 
+def _mean(values) -> float | None:
+    present = [value for value in values if value is not None]
+    return statistics.mean(present) if present else None
+
+
 @dataclass
 class PowerSummary:
-    """What a :class:`PowerSampler` saw; per-GPU figures are averaged across the GPUs."""
+    """
+    What a :class:`PowerSampler` saw; per-GPU figures are averaged across the GPUs, and *timeline*
+    holds every sample.
+    """
 
     samples: int = 0
     gpu_count: int = 0
     gpu_limit_w: float | None = None
     gpu_avg_w: float | None = None
     gpu_max_w: float | None = None
+    gpu_busy_avg_pct: float | None = None
+    gpu_busy_max_pct: float | None = None
+    gpu_memory_busy_avg_pct: float | None = None
     server_avg_w: float | None = None
     server_max_w: float | None = None
     server_unavailable: str | None = None
     errors: list[str] = field(default_factory=list)
+    timeline: list[GpuSample] = field(default_factory=list)
 
 
 class PowerSampler:
     """
-    Sample GPU power, and server power when *server* is set, every *interval* seconds, on
+    Sample GPU power and activity, and server power when *server* is set, every *interval* seconds, on
     *host*, else this machine. *server_unavailable* says why server power is not sampled, e.g.
     :data:`NEEDS_SUDO`.
     """
@@ -169,7 +266,8 @@ class PowerSampler:
         self._interval = interval
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self._gpu: list[float] = []
+        self._started = time.monotonic()
+        self._timeline: list[GpuSample] = []
         self._limits: list[float] = []
         self._gpu_count = 0
         self._wall: list[float] = []
@@ -183,10 +281,10 @@ class PowerSampler:
             # The caps are static: read them once, not every interval.
             if self._vendor is AMD and self._amd_limits is None:
                 self._amd_limits = amd_power_limits(self._host)
-            readings = gpu_power_watts(self._host, self._vendor, self._amd_limits)
+            readings = gpu_readings(self._host, self._vendor, self._amd_limits)
             self._gpu_count = len(readings)
-            self._gpu.append(statistics.mean(draw for draw, _ in readings))
-            self._limits = [limit for _, limit in readings if limit is not None]
+            self._timeline.append(GpuSample(time.monotonic() - self._started, tuple(readings)))
+            self._limits = [reading.limit_w for reading in readings if reading.limit_w is not None]
         except PowerReadingUnavailable as exc:
             self._errors.setdefault("gpu", str(exc))
         if self._server:
@@ -202,6 +300,7 @@ class PowerSampler:
 
     def start(self) -> None:
         self._stop.clear()
+        self._started = time.monotonic()
         self._thread = threading.Thread(target=self._run, name="power-sampler", daemon=True)
         self._thread.start()
 
@@ -209,14 +308,20 @@ class PowerSampler:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=60)
+        power = [m for sample in self._timeline if (m := _mean(gpu.power_w for gpu in sample.gpus)) is not None]
+        busy = [m for sample in self._timeline if (m := _mean(gpu.busy_pct for gpu in sample.gpus)) is not None]
         return PowerSummary(
             samples=self._samples,
             gpu_count=self._gpu_count,
             gpu_limit_w=statistics.mean(self._limits) if self._limits else None,
-            gpu_avg_w=statistics.mean(self._gpu) if self._gpu else None,
-            gpu_max_w=max(self._gpu) if self._gpu else None,
+            gpu_avg_w=statistics.mean(power) if power else None,
+            gpu_max_w=max(power) if power else None,
+            gpu_busy_avg_pct=statistics.mean(busy) if busy else None,
+            gpu_busy_max_pct=max(busy) if busy else None,
+            gpu_memory_busy_avg_pct=_mean(gpu.memory_busy_pct for sample in self._timeline for gpu in sample.gpus),
             server_avg_w=statistics.mean(self._wall) if self._wall else None,
             server_max_w=max(self._wall) if self._wall else None,
             server_unavailable=self._server_unavailable,
             errors=list(self._errors.values()),
+            timeline=list(self._timeline),
         )
