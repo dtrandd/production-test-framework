@@ -1,17 +1,18 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
 # Copyright (c) 2026 Delos Data, Inc.
 """
-Report the power and GPU activity a :class:`~production_test_framework.agentx.power.PowerSampler`
-measured during a run.
+Report the power, GPU activity and vLLM KV cache use a
+:class:`~production_test_framework.agentx.power.PowerSampler` measured during a run.
 """
 
 import statistics
+from collections.abc import Callable, Iterable
 
 from ..agentx.power import GpuReading, GpuSample, PowerSummary
 from .charts import timeline_figure
 from .formatting import format_cell
 
-__all__ = ["gpu_activity_figure", "power_summary_rows", "report_power"]
+__all__ = ["gpu_activity_figure", "kv_cache_figure", "power_summary_rows", "report_power"]
 
 #: Caption under the GPU activity figure: what busy does and does not mean.
 BUSY_CAPTION = (
@@ -19,6 +20,14 @@ BUSY_CAPTION = (
     "amd-smi (gfx_activity) report it; it can read near 100% well short of the GPU's capacity, so read "
     "it with the power drawn. Memory busy is the share of the period its memory was read or written."
 )
+
+#: Caption under the KV cache figure when it has a transfer panel.
+TRANSFER_RATE_CAPTION = (
+    "Transfer rate is the KV cache each decode worker pulled from the prefill workers over NIXL in each "
+    "sample period, from vLLM's metrics; workers that moved none are left out."
+)
+
+Lines = list[tuple[str, list[tuple[float, float]]]]
 
 
 def power_summary_rows(power: PowerSummary) -> list[list[str]]:
@@ -51,19 +60,54 @@ def _percent(value: float | None, missing: str) -> str:
     return f"{value:.1f}" if value is not None else missing
 
 
-def _lines(timeline: list[GpuSample], value) -> list[tuple[str, list[tuple[float, float]]]]:
-    """Each GPU's ``(seconds, value)`` points, then their mean's; [] when no sample has a value."""
-    per_gpu: dict[int, list[tuple[float, float]]] = {}
+def _series(samples: Iterable[tuple[float, list[tuple[str, float | None]]]], mean_label: str) -> Lines:
+    """Each label's ``(seconds, value)`` points, then their mean's; [] when no sample has a value."""
+    per_label: dict[str, list[tuple[float, float]]] = {}
     mean = []
-    for sample in timeline:
-        present = [(gpu.index, v) for gpu in sample.gpus if (v := value(gpu)) is not None]
-        for index, v in present:
-            per_gpu.setdefault(index, []).append((sample.seconds, v))
+    for seconds, values in samples:
+        present = [(label, v) for label, v in values if v is not None]
+        for label, v in present:
+            per_label.setdefault(label, []).append((seconds, v))
         if present:
-            mean.append((sample.seconds, statistics.mean(v for _, v in present)))
-    if not mean:
-        return []
-    return [*((f"GPU {index}", points) for index, points in sorted(per_gpu.items())), ("mean of the GPUs", mean)]
+            mean.append((seconds, statistics.mean(v for _, v in present)))
+    return [*per_label.items(), (mean_label, mean)] if mean else []
+
+
+def _lines(timeline: list[GpuSample], value: Callable[[GpuReading], float | None]) -> Lines:
+    """Each GPU's ``(seconds, value)`` points, then their mean's; [] when no sample has a value."""
+    return _series(
+        ((s.seconds, [(f"GPU {gpu.index}", value(gpu)) for gpu in s.gpus]) for s in timeline), "mean of the GPUs"
+    )
+
+
+def _usage_lines(timeline: list[GpuSample]) -> Lines:
+    return _series(
+        ((s.seconds, [(w.endpoint, w.kv_cache_usage_pct) for w in s.workers]) for s in timeline), "mean of the workers"
+    )
+
+
+def _transfer_rate_lines(timeline: list[GpuSample]) -> Lines:
+    """GB/s each worker pulled between samples; workers that never moved any are left out."""
+    last: dict[str, tuple[float, float]] = {}
+    rates: list[tuple[float, list[tuple[str, float | None]]]] = []
+    moved: set[str] = set()
+    for sample in timeline:
+        values: list[tuple[str, float | None]] = []
+        for worker in sample.workers:
+            if worker.kv_bytes_transferred is None:
+                continue
+            before = last.get(worker.endpoint)
+            last[worker.endpoint] = (sample.seconds, worker.kv_bytes_transferred)
+            # A drop in the running total means the worker restarted: start again from it.
+            if before is None or sample.seconds <= before[0] or worker.kv_bytes_transferred < before[1]:
+                continue
+            delta = worker.kv_bytes_transferred - before[1]
+            if delta:
+                moved.add(worker.endpoint)
+            values.append((worker.endpoint, delta / (sample.seconds - before[0]) / 1e9))
+        rates.append((sample.seconds, values))
+    kept = [(seconds, [(name, v) for name, v in values if name in moved]) for seconds, values in rates]
+    return _series(kept, "mean of the workers") if moved else []
 
 
 def gpu_activity_figure(power: PowerSummary) -> str:
@@ -87,10 +131,21 @@ def gpu_activity_figure(power: PowerSummary) -> str:
     )
 
 
+def kv_cache_figure(power: PowerSummary) -> str:
+    """Each vLLM worker's KV cache usage and NIXL transfer rate over the run, or "" without two samples."""
+    return timeline_figure(
+        [
+            ("KV cache usage", "%", _usage_lines(power.timeline), 100.0),
+            ("KV transfer rate", "GB/s", _transfer_rate_lines(power.timeline), 0.0),
+        ],
+        legend=("each vLLM worker", "mean of the workers"),
+    )
+
+
 def report_power(reporter, power: PowerSummary | None) -> None:
     """
-    The "Measured power" table, the GPU activity over the run, and why any reading was
-    unavailable; nothing without *power*.
+    The "Measured power" table, the GPU activity and vLLM KV cache use over the run, and why any
+    reading was unavailable; nothing without *power*.
     """
     if power is None:
         return
@@ -98,5 +153,9 @@ def report_power(reporter, power: PowerSummary | None) -> None:
     if figure := gpu_activity_figure(power):
         reporter.figure(figure, title="GPU activity")
         reporter.note(BUSY_CAPTION)
+    if figure := kv_cache_figure(power):
+        reporter.figure(figure, title="vLLM KV cache")
+        if _transfer_rate_lines(power.timeline):
+            reporter.note(TRANSFER_RATE_CAPTION)
     for error in power.errors:
         reporter.note(f"Power reading unavailable: {error}")

@@ -3,6 +3,7 @@
 """
 Power readings on this host: per-GPU power and activity from ``nvidia-smi`` or ``amd-smi``, which
 need no privileges, and whole-server wall power from the BMC through ``ipmitool``, which needs root.
+:class:`PowerSampler` can also read each vLLM worker's KV cache figures from its ``/metrics``.
 """
 
 import re
@@ -10,10 +11,12 @@ import shlex
 import statistics
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from ..gpus import AMD, NVIDIA, AmdSmiError, GpuVendor, amd_smi_json, amd_smi_number
 from ..host import Host
+from ..vllm.metrics import MetricsUnavailable, WorkerReading, worker_reading
 
 __all__ = [
     "AMD_GPU_LIMIT_ARGS",
@@ -82,10 +85,11 @@ class GpuReading:
 
 @dataclass(frozen=True)
 class GpuSample:
-    """Every GPU's reading at *seconds* after the sampler started."""
+    """Every GPU's reading, and every vLLM worker's, at *seconds* after the sampler started."""
 
     seconds: float
     gpus: tuple[GpuReading, ...]
+    workers: tuple[WorkerReading, ...] = ()
 
 
 def gpu_power_watts(
@@ -247,7 +251,7 @@ class PowerSampler:
     """
     Sample GPU power and activity, and server power when *server* is set, every *interval* seconds, on
     *host*, else this machine. *server_unavailable* says why server power is not sampled, e.g.
-    :data:`NEEDS_SUDO`.
+    :data:`NEEDS_SUDO`. Given ``metrics_urls``, :meth:`start` also samples those vLLM workers.
     """
 
     def __init__(
@@ -274,19 +278,32 @@ class PowerSampler:
         self._samples = 0
         self._errors: dict[str, str] = {}
         self._amd_limits: dict[int, float | None] | None = None
+        self._metrics_urls: tuple[str, ...] = ()
+
+    def _worker_readings(self) -> list[WorkerReading]:
+        readings = []
+        for url in self._metrics_urls:
+            try:
+                readings.append(worker_reading(url))
+            except MetricsUnavailable as exc:
+                self._errors.setdefault("metrics", f"vLLM metrics: {exc}")
+        return readings
 
     def _sample(self) -> None:
         self._samples += 1
+        seconds = time.monotonic() - self._started
+        readings: list[GpuReading] = []
         try:
             # The caps are static: read them once, not every interval.
             if self._vendor is AMD and self._amd_limits is None:
                 self._amd_limits = amd_power_limits(self._host)
             readings = gpu_readings(self._host, self._vendor, self._amd_limits)
             self._gpu_count = len(readings)
-            self._timeline.append(GpuSample(time.monotonic() - self._started, tuple(readings)))
             self._limits = [reading.limit_w for reading in readings if reading.limit_w is not None]
         except PowerReadingUnavailable as exc:
             self._errors.setdefault("gpu", str(exc))
+        if (workers := self._worker_readings()) or readings:
+            self._timeline.append(GpuSample(seconds, tuple(readings), tuple(workers)))
         if self._server:
             try:
                 self._wall.append(server_power_watts(self._host))
@@ -298,7 +315,9 @@ class PowerSampler:
             self._sample()
             self._stop.wait(self._interval)
 
-    def start(self) -> None:
+    def start(self, metrics_urls: Sequence[str] = ()) -> None:
+        """Sample until :meth:`stop`, reading each vLLM worker's *metrics_urls* too."""
+        self._metrics_urls = tuple(metrics_urls)
         self._stop.clear()
         self._started = time.monotonic()
         self._thread = threading.Thread(target=self._run, name="power-sampler", daemon=True)
