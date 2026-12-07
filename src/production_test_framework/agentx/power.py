@@ -3,7 +3,8 @@
 """
 Power readings on this host: per-GPU power and activity from ``nvidia-smi`` or ``amd-smi``, which
 need no privileges, and whole-server wall power from the BMC through ``ipmitool``, which needs root.
-:class:`PowerSampler` can also read each vLLM worker's KV cache figures from its ``/metrics``.
+:class:`PowerSampler` can also read each vLLM worker's KV cache figures from its ``/metrics``, and
+note which GPUs prefill and which decode.
 """
 
 import re
@@ -13,10 +14,15 @@ import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from ..gpus import AMD, NVIDIA, AmdSmiError, GpuVendor, amd_smi_json, amd_smi_number
 from ..host import Host
 from ..vllm.metrics import MetricsUnavailable, WorkerReading, worker_reading
+
+if TYPE_CHECKING:
+    from ..vllm.server import VllmWorker
 
 __all__ = [
     "AMD_GPU_LIMIT_ARGS",
@@ -229,7 +235,8 @@ def _mean(values) -> float | None:
 class PowerSummary:
     """
     What a :class:`PowerSampler` saw; per-GPU figures are averaged across the GPUs, and *timeline*
-    holds every sample.
+    holds every sample. *gpu_roles* and *worker_roles* give each GPU index and worker endpoint's vLLM
+    role (``server``, ``prefill`` or ``decode``) where the sampler was given the workers.
     """
 
     samples: int = 0
@@ -245,13 +252,15 @@ class PowerSummary:
     server_unavailable: str | None = None
     errors: list[str] = field(default_factory=list)
     timeline: list[GpuSample] = field(default_factory=list)
+    gpu_roles: dict[int, str] = field(default_factory=dict)
+    worker_roles: dict[str, str] = field(default_factory=dict)
 
 
 class PowerSampler:
     """
     Sample GPU power and activity, and server power when *server* is set, every *interval* seconds, on
     *host*, else this machine. *server_unavailable* says why server power is not sampled, e.g.
-    :data:`NEEDS_SUDO`. Given ``metrics_urls``, :meth:`start` also samples those vLLM workers.
+    :data:`NEEDS_SUDO`. Given vLLM workers, :meth:`start` also samples their metrics.
     """
 
     def __init__(
@@ -279,6 +288,8 @@ class PowerSampler:
         self._errors: dict[str, str] = {}
         self._amd_limits: dict[int, float | None] | None = None
         self._metrics_urls: tuple[str, ...] = ()
+        self._gpu_roles: dict[int, str] = {}
+        self._worker_roles: dict[str, str] = {}
 
     def _worker_readings(self) -> list[WorkerReading]:
         readings = []
@@ -315,9 +326,11 @@ class PowerSampler:
             self._sample()
             self._stop.wait(self._interval)
 
-    def start(self, metrics_urls: Sequence[str] = ()) -> None:
-        """Sample until :meth:`stop`, reading each vLLM worker's *metrics_urls* too."""
-        self._metrics_urls = tuple(metrics_urls)
+    def start(self, workers: Sequence[VllmWorker] = ()) -> None:
+        """Sample until :meth:`stop`, reading each of the vLLM *workers*' metrics too."""
+        self._metrics_urls = tuple(f"{worker.url}/metrics" for worker in workers)
+        self._gpu_roles = {gpu: worker.role for worker in workers for gpu in worker.gpus}
+        self._worker_roles = {urlsplit(worker.url).netloc: worker.role for worker in workers}
         self._stop.clear()
         self._started = time.monotonic()
         self._thread = threading.Thread(target=self._run, name="power-sampler", daemon=True)
@@ -343,4 +356,6 @@ class PowerSampler:
             server_unavailable=self._server_unavailable,
             errors=list(self._errors.values()),
             timeline=list(self._timeline),
+            gpu_roles=dict(self._gpu_roles),
+            worker_roles=dict(self._worker_roles),
         )

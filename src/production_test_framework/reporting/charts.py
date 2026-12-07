@@ -9,7 +9,7 @@ from collections.abc import Callable
 
 from .formatting import format_number
 
-__all__ = ["latency_percentile_figure", "scatter_figure", "timeline_figure"]
+__all__ = ["Line", "latency_percentile_figure", "scatter_figure", "styled_timeline_figure", "timeline_figure"]
 
 LATENCY_FAMILIES = (
     ("ttft", "TTFT", "time to first token"),
@@ -248,21 +248,23 @@ _LINE_H = 180
 _LINE_PAD = (44, 12, 10, 30)  # left, right, top, bottom
 
 
-def _timeline_panel(title: str, unit: str, lines: list[tuple[str, list[tuple[float, float]]]], y_top: float) -> str:
+#: A timeline's line: ``(label, [(seconds, value)], css class)``.
+Line = tuple[str, list[tuple[float, float]], str]
+
+
+def _timeline_panel(title: str, unit: str, lines: list[Line], y_top: float) -> str:
     left, right, top, bottom = _LINE_PAD
     width, height = _LINE_W - left - right, _LINE_H - top - bottom
-    end = max(x for _, points in lines for x, _ in points) or 1.0
-    top_value = max([y_top, *(y for _, points in lines for _, y in points)]) or 1.0
+    end = max(x for _, points, _ in lines for x, _ in points) or 1.0
+    top_value = max([y_top, *(y for _, points, _ in lines for _, y in points)]) or 1.0
 
     def path(points: list[tuple[float, float]]) -> str:
         return " ".join(f"{left + x / end * width:.1f},{top + height - y / top_value * height:.1f}" for x, y in points)
 
-    *gpus, (mean_label, mean) = lines
     marks = [
-        f"<polyline class='cs1' points='{path(points)}'><title>{html.escape(label)}</title></polyline>"
-        for label, points in gpus
+        f"<polyline class='{css}' points='{path(points)}'><title>{html.escape(label)}</title></polyline>"
+        for label, points, css in lines
     ]
-    marks.append(f"<polyline class='cs4' points='{path(mean)}'><title>{html.escape(mean_label)}</title></polyline>")
     base = top + height
     minutes = html.escape(format_number(end / 60, significant=2))
     axes = (
@@ -283,18 +285,32 @@ def _timeline_panel(title: str, unit: str, lines: list[tuple[str, list[tuple[flo
     )
 
 
-def _timeline_legend(thin: str, bold: str) -> str:
-    # About 6px a character at the legend's 10px font.
-    second = 28 + 6 * len(thin) + 20
-    width = second + 26 + 6 * len(bold)
-    marks = (
-        f"<line class='cs1' x1='2' y1='9' x2='22' y2='9'/><text class='cv' x='28' y='9'>{html.escape(thin)}</text>"
-        f"<line class='cs4' x1='{second}' y1='9' x2='{second + 20}' y2='9'/>"
-        f"<text class='cv' x='{second + 26}' y='9'>{html.escape(bold)}</text>"
-    )
+def _timeline_legend(entries: list[tuple[str, str]]) -> str:
+    marks, x = [], 2
+    for css, label in entries:
+        marks.append(
+            f"<line class='{css}' x1='{x}' y1='9' x2='{x + 20}' y2='9'/>"
+            f"<text class='cv' x='{x + 26}' y='9'>{html.escape(label)}</text>"
+        )
+        # About 6px a character at the legend's 10px font.
+        x += 26 + 6 * len(label) + 20
+    width = x - 18
     # Drawn 1.4x so its text matches the panels' scaled-up labels, as the scatter legend is.
     size = f"viewBox='0 0 {width} 18' style='width:{width * 1.4:.0f}px'"
-    return f"<div class='chart'><svg {size} role='img' aria-label='legend'>{marks}</svg></div>"
+    return f"<div class='chart'><svg {size} role='img' aria-label='legend'>{''.join(marks)}</svg></div>"
+
+
+def styled_timeline_figure(panels: list[tuple[str, str, list[Line], float]], legend: list[tuple[str, str]]) -> str:
+    """
+    Line charts over a run, one per ``(title, unit, lines, y_top)`` panel, each line drawn in order
+    in its own css class, under a legend of ``(css class, label)``. The y axis runs from 0 to *y_top*
+    or the highest value. Panels with no line of two points are left out, and "" is returned when
+    none remain.
+    """
+    drawn = [_timeline_panel(*panel) for panel in panels if any(len(points) >= 2 for _, points, _ in panel[2])]
+    if not drawn:
+        return ""
+    return f"{_timeline_legend(legend)}<div class='charts'>{''.join(drawn)}</div>"
 
 
 def timeline_figure(
@@ -307,7 +323,9 @@ def timeline_figure(
     their mean, drawn bold. The y axis runs from 0 to *y_top* or the highest value. Panels with fewer
     than two points in their mean are left out, and "" is returned when none remain.
     """
-    drawn = [_timeline_panel(*panel) for panel in panels if panel[2] and len(panel[2][-1][1]) >= 2]
-    if not drawn:
-        return ""
-    return f"{_timeline_legend(*legend)}<div class='charts'>{''.join(drawn)}</div>"
+    styled = [
+        (title, unit, [*((label, points, "cs1") for label, points in lines[:-1]), (*lines[-1], "cs4")], y_top)
+        for title, unit, lines, y_top in panels
+        if lines and len(lines[-1][1]) >= 2
+    ]
+    return styled_timeline_figure(styled, [("cs1", legend[0]), ("cs4", legend[1])])

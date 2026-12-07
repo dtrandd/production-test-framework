@@ -8,15 +8,17 @@ from unittest.mock import MagicMock, patch
 import pytest
 import requests
 
-from production_test_framework.agentx.power import GpuSample, PowerSampler, PowerSummary
+from production_test_framework.agentx.power import GpuReading, GpuSample, PowerSampler, PowerSummary
 from production_test_framework.reporting.power import (
     TRANSFER_RATE_CAPTION,
     _transfer_rate_lines,
     _usage_lines,
+    gpu_activity_figure,
     kv_cache_figure,
     report_power,
 )
 from production_test_framework.vllm.metrics import MetricsUnavailable, WorkerReading, metric_values, worker_reading
+from production_test_framework.vllm.server import VllmWorker
 
 METRICS = """# HELP vllm:kv_cache_usage_perc KV-cache usage. 1 means 100 percent usage.
 # TYPE vllm:kv_cache_usage_perc gauge
@@ -66,7 +68,9 @@ class TestSamplerWorkers:
     def test_samples_the_workers_with_the_gpus(self):
         sampler = PowerSampler()
         with patch("production_test_framework.agentx.power.threading.Thread"):
-            sampler.start(["http://node:8100/metrics", "http://node:8200/metrics"])
+            sampler.start(
+                [VllmWorker("prefill", 8100, (0,), hostname="node"), VllmWorker("decode", 8200, (1,), hostname="node")]
+            )
         with (
             patch("production_test_framework.agentx.power.gpu_readings", return_value=[]),
             patch(
@@ -78,6 +82,8 @@ class TestSamplerWorkers:
         summary = sampler.stop()
         assert [sample.workers for sample in summary.timeline] == [(WorkerReading("node:8100", 10.0),)]
         assert summary.errors == ["vLLM metrics: node:8200: refused"]
+        assert summary.gpu_roles == {0: "prefill", 1: "decode"}
+        assert summary.worker_roles == {"node:8100": "prefill", "node:8200": "decode"}
 
     def test_no_urls_reads_no_worker(self):
         sampler = PowerSampler()
@@ -144,3 +150,65 @@ class TestKvCacheFigure:
         report_power(reporter, DISAGG)
         assert "vLLM KV cache" in [call.kwargs["title"] for call in reporter.figure.call_args_list]
         assert TRANSFER_RATE_CAPTION in [call.args[0] for call in reporter.note.call_args_list]
+
+
+def _disagg(*samples: tuple[float, list[GpuReading]]) -> PowerSummary:
+    return PowerSummary(
+        timeline=[GpuSample(seconds, tuple(gpus)) for seconds, gpus in samples],
+        gpu_roles={0: "prefill", 1: "prefill", 2: "decode"},
+        gpu_limit_w=300.0,
+    )
+
+
+class TestRoleSplit:
+    def test_disaggregated_gpu_activity_draws_each_role_and_its_mean(self):
+        summary = _disagg(
+            (
+                0.0,
+                [
+                    GpuReading(0, 100.0, busy_pct=20.0),
+                    GpuReading(1, 100.0, busy_pct=40.0),
+                    GpuReading(2, 1.0, busy_pct=90.0),
+                ],
+            ),
+            (
+                5.0,
+                [
+                    GpuReading(0, 100.0, busy_pct=60.0),
+                    GpuReading(1, 100.0, busy_pct=80.0),
+                    GpuReading(2, 1.0, busy_pct=70.0),
+                ],
+            ),
+        )
+        figure = gpu_activity_figure(summary)
+        assert "each prefill GPU" in figure and "decode mean" in figure and "mean of the GPUs" not in figure
+        assert "<title>GPU 2 (decode)</title>" in figure
+        # Busy and power have values; memory busy has none, so it is left out.
+        assert figure.count("class='cp4'") == figure.count("class='cd4'") == 2 + 1
+
+    def test_role_means_average_only_that_roles_gpus(self):
+        from production_test_framework.reporting.power import _by_role
+
+        lines = _by_role(
+            [(0.0, [("GPU 0", 20.0), ("GPU 1", 40.0), ("GPU 2", 90.0), ("GPU 3", 5.0)])],
+            {"GPU 0": "prefill", "GPU 1": "prefill", "GPU 2": "decode"},
+        )
+        assert [(label, css) for label, _, css in lines] == [
+            ("GPU 0 (prefill)", "cp1"),
+            ("GPU 1 (prefill)", "cp1"),
+            ("GPU 2 (decode)", "cd1"),
+            ("prefill mean", "cp4"),
+            ("decode mean", "cd4"),
+        ]
+        assert lines[3][1] == [(0.0, 30.0)]
+
+    def test_aggregated_gpu_activity_keeps_one_mean(self):
+        summary = _disagg((0.0, [GpuReading(0, 100.0, busy_pct=20.0)]), (5.0, [GpuReading(0, 100.0, busy_pct=60.0)]))
+        summary.gpu_roles = {0: "server"}
+        figure = gpu_activity_figure(summary)
+        assert "mean of the GPUs" in figure and "prefill" not in figure
+
+    def test_disaggregated_kv_cache_labels_workers_by_role(self):
+        summary = PowerSummary(timeline=DISAGG.timeline, worker_roles={"node:8100": "prefill", "node:8200": "decode"})
+        figure = kv_cache_figure(summary)
+        assert "<title>node:8100 (prefill)</title>" in figure and "each decode worker" in figure
