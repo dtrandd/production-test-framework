@@ -204,9 +204,11 @@ def _summary(*samples: tuple[float, list[GpuReading]], limit: float | None = 300
 
 
 class TestGpuActivityReport:
-    def test_rows_add_busy_and_memory_busy(self):
-        rows = {row[0]: row[1:] for row in power_summary_rows(PowerSummary(gpu_busy_avg_pct=77.5, gpu_busy_max_pct=95))}
-        assert rows["GPU busy mean"] == ["77.5", "%"]
+    def test_rows_add_busy_and_memory_busy_to_one_decimal(self):
+        summary = PowerSummary(gpu_busy_avg_pct=97.3607, gpu_busy_max_pct=100)
+        rows = {row[0]: row[1:] for row in power_summary_rows(summary)}
+        assert rows["GPU busy mean"] == ["97.4", "%"]
+        assert rows["GPU busy max"] == ["100.0", "%"]
         assert rows["GPU memory busy mean"] == ["not measured", "%"]
 
     def test_figure_draws_each_gpu_and_their_mean(self):

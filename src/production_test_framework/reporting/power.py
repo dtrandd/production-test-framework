@@ -31,9 +31,9 @@ def power_summary_rows(power: PowerSummary) -> list[list[str]]:
         ["GPU power limit", format_cell(power.gpu_limit_w), "W/GPU"],
         ["GPU power mean", format_cell(power.gpu_avg_w) if power.gpu_avg_w is not None else not_measured, "W/GPU"],
         ["GPU power max", format_cell(power.gpu_max_w) if power.gpu_max_w is not None else not_measured, "W/GPU"],
-        ["GPU busy mean", _or(power.gpu_busy_avg_pct, not_measured), "%"],
-        ["GPU busy max", _or(power.gpu_busy_max_pct, not_measured), "%"],
-        ["GPU memory busy mean", _or(power.gpu_memory_busy_avg_pct, not_measured), "%"],
+        ["GPU busy mean", _percent(power.gpu_busy_avg_pct, not_measured), "%"],
+        ["GPU busy max", _percent(power.gpu_busy_max_pct, not_measured), "%"],
+        ["GPU memory busy mean", _percent(power.gpu_memory_busy_avg_pct, not_measured), "%"],
         [
             "server wall power mean",
             format_cell(power.server_avg_w) if power.server_avg_w is not None else no_server,
@@ -47,8 +47,8 @@ def power_summary_rows(power: PowerSummary) -> list[list[str]]:
     ]
 
 
-def _or(value: float | None, missing: str) -> str:
-    return format_cell(value) if value is not None else missing
+def _percent(value: float | None, missing: str) -> str:
+    return f"{value:.1f}" if value is not None else missing
 
 
 def _lines(timeline: list[GpuSample], value) -> list[tuple[str, list[tuple[float, float]]]]:
