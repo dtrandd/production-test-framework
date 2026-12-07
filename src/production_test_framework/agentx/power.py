@@ -14,15 +14,12 @@ import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from ..gpus import AMD, NVIDIA, AmdSmiError, GpuVendor, amd_smi_json, amd_smi_number
 from ..host import Host
 from ..vllm.metrics import MetricsUnavailable, WorkerReading, worker_reading
-
-if TYPE_CHECKING:
-    from ..vllm.server import VllmWorker
+from ..vllm.server import VllmWorker
 
 __all__ = [
     "AMD_GPU_LIMIT_ARGS",
