@@ -336,12 +336,14 @@ class PowerSampler:
             self._stop.wait(max(0.0, due - now))
 
     def start(self, workers: Sequence[VllmWorker] = ()) -> None:
-        """Sample until :meth:`stop`, reading each of the vLLM *workers*' metrics too."""
+        """Sample afresh until :meth:`stop`, reading each of the vLLM *workers*' metrics too."""
         self._metrics_urls = tuple(f"{worker.url}/metrics" for worker in workers)
         self._gpu_roles = {gpu: worker.role for worker in workers for gpu in worker.gpus}
         self._worker_roles = {urlsplit(worker.url).netloc: worker.role for worker in workers}
         self._stop.clear()
         self._started = time.monotonic()
+        self._timeline, self._limits, self._wall, self._errors = [], [], [], {}
+        self._gpu_count = self._samples = 0
         self._thread = threading.Thread(target=self._run, name="power-sampler", daemon=True)
         self._thread.start()
 

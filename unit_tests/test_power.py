@@ -169,6 +169,20 @@ class TestPowerSampler:
         assert [sample.gpus[1].busy_pct for sample in summary.timeline] == [70, 100]
         assert summary.errors == []
 
+    def test_a_second_start_summarises_only_its_own_samples(self):
+        sampler = PowerSampler()
+        with patch.object(sampler, "_run"):
+            with _patched(*[CommandResult(0, "0, 10, 70, 50, 5", "")] * 2):
+                sampler.start()
+                sampler._sample()
+                sampler._sample()
+            sampler.stop()
+            with _patched(CommandResult(0, "0, 30, 70, 90, 25", "")):
+                sampler.start()
+                sampler._sample()
+            summary = sampler.stop()
+        assert (summary.samples, summary.gpu_avg_w, len(summary.timeline)) == (1, 30, 1)
+
     def test_samples_the_given_host(self):
         sampler = PowerSampler(host=Host("gpu-node"))
         with _patched(CommandResult(0, "0, 10, 70, 0, 0", "")) as run:
