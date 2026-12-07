@@ -12,11 +12,13 @@ from typing import Any
 
 from ..agentx.gpu_economics import ECONOMICS_METRICS, SYSTEM_QUERY, X_AXIS_METRICS, EconomicsInputs, economics_metrics
 from ..agentx.power import PowerSummary
+from ..agentx.server_metrics import worker_kv_stats
 from ..workload.agentx_workload import AgentxResult, AgentxWorkload
 from ..workload.workload import WorkloadResult
 from .charts import latency_percentile_figure, scatter_figure
 from .environment import benchmark_option_rows, display_path
 from .formatting import convert_time, format_cell, format_duration, format_for_unit, format_number
+from .kv_cache import report_kv_cache
 from .power import report_power
 from .workload import _token_ratio
 
@@ -451,7 +453,7 @@ def report_agentx_result(
     run_label: str = "this run",
 ) -> None:
     """
-    Write *result* into *reporter*: the result tables, then the figures.
+    Write *result* into *reporter*: the result tables, power and KV cache use, then the figures.
 
     With *economics*, adds the InferenceX cost and power metrics, charted against each x-axis
     with one point per *history* run, ``(label, scored aggregate)``, besides this one, labelled
@@ -462,6 +464,7 @@ def report_agentx_result(
             reporter.note(f"AgentX artifacts: {display_path(agentx.run_dir)}")
             _report_agentx_tables(reporter, agentx, result.runtime)
             report_power(reporter, power)
+            report_kv_cache(reporter, worker_kv_stats(agentx.artifact_dir))
             if economics is not None and agentx.scored:
                 _report_agentx_economics_tables(reporter, agentx.scored, economics)
             _report_agentx_figures(reporter, agentx)

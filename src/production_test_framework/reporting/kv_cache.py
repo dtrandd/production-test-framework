@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Delos Data, Inc.
+"""
+Report each vLLM worker's KV cache usage and NIXL KV cache transfers during a run.
+"""
+
+from collections.abc import Sequence
+
+from ..agentx.server_metrics import WorkerKvStats
+
+__all__ = ["kv_cache_usage_rows", "kv_transfer_rows", "report_kv_cache"]
+
+USAGE_TITLE = "vLLM KV cache usage"
+TRANSFER_TITLE = "KV cache transfers (NIXL)"
+
+TRANSFER_CAPTION = (
+    "vLLM counts each transfer on the decode worker that pulls a request's KV cache from a prefill "
+    "worker. GB/s is the data moved over the time spent transferring, not over the whole run."
+)
+
+
+def _pct(value: float | None) -> str:
+    return f"{value:.1f}" if value is not None else "-"
+
+
+def kv_cache_usage_rows(stats: Sequence[WorkerKvStats]) -> list[list[str]]:
+    """``(worker, mean, p90, max)`` % of each worker's KV cache pool in use."""
+    return [
+        [worker.endpoint, _pct(worker.usage_avg_pct), _pct(worker.usage_p90_pct), _pct(worker.usage_max_pct)]
+        for worker in stats
+        if worker.usage_avg_pct is not None
+    ]
+
+
+def _transfer_row(name: str, transfers: int, sent: float, seconds: float, failed: int) -> list[str]:
+    rate = f"{sent / seconds / 1e9:.1f}" if seconds > 0 else "-"
+    return [name, str(transfers), f"{sent / 1e9:.1f}", f"{seconds:.1f}", rate, str(failed)]
+
+
+def kv_transfer_rows(stats: Sequence[WorkerKvStats]) -> list[list[str]]:
+    """The workers that made a NIXL transfer, then all of them together; [] when none did."""
+    moving = [worker for worker in stats if worker.transfers or worker.failed_transfers]
+    if not moving:
+        return []
+    rows = [
+        _transfer_row(w.endpoint, w.transfers, w.bytes_transferred, w.transfer_seconds, w.failed_transfers)
+        for w in moving
+    ]
+    if len(moving) > 1:
+        rows.append(
+            _transfer_row(
+                "all workers",
+                sum(w.transfers for w in moving),
+                sum(w.bytes_transferred for w in moving),
+                sum(w.transfer_seconds for w in moving),
+                sum(w.failed_transfers for w in moving),
+            )
+        )
+    return rows
+
+
+def report_kv_cache(reporter, stats: Sequence[WorkerKvStats]) -> None:
+    """The KV cache usage table, and the transfer table for a disaggregated run; nothing without *stats*."""
+    if usage := kv_cache_usage_rows(stats):
+        reporter.table(["worker", "mean %", "p90 %", "max %"], usage, title=USAGE_TITLE)
+    if transfers := kv_transfer_rows(stats):
+        reporter.table(
+            ["worker", "transfers", "GB moved", "transfer time (s)", "GB/s while transferring", "failed"],
+            transfers,
+            title=TRANSFER_TITLE,
+        )
+        reporter.note(TRANSFER_CAPTION)
