@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import pytest
 
-from production_test_framework.gpus import AmdSmiError, amd_smi_json, amd_smi_number, parse_amd_smi_json
+from production_test_framework.gpus import AmdSmiError, amd_smi_json, amd_smi_number, parse_amd_smi_json, smi_number
 from production_test_framework.ssh import CommandResult
 
 TWO_GPUS = '{"gpu_data": [{"gpu": 0}, {"gpu": 1}]}'
@@ -46,10 +46,22 @@ class TestAmdSmiJson:
             amd_smi_json(None, "static")
 
 
-class TestAmdSmiNumber:
+class TestSmiNumber:
     @pytest.mark.parametrize(
         ("value", "number"),
-        [({"value": 300, "unit": "W"}, 300.0), ("300 W", 300.0), (95, 95.0), ("N/A", None), (None, None)],
+        [
+            ({"value": 300, "unit": "W"}, 300.0),
+            ("300 W", 300.0),
+            (95, 95.0),
+            (" 45.67", 45.67),
+            ("N/A", None),
+            ("[N/A]", None),
+            (".", None),
+            (None, None),
+        ],
     )
     def test_reads_each_form(self, value, number):
-        assert amd_smi_number(value) == number
+        assert smi_number(value) == number
+
+    def test_the_amd_smi_name_still_works(self):
+        assert amd_smi_number is smi_number

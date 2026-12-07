@@ -16,7 +16,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
-from ..gpus import AMD, NVIDIA, AmdSmiError, GpuVendor, amd_smi_json, amd_smi_number
+from ..gpus import AMD, NVIDIA, AmdSmiError, GpuVendor, amd_smi_json, smi_number
 from ..host import Host
 from ..vllm.metrics import MetricsUnavailable, WorkerReading, worker_reading
 from ..vllm.server import VllmWorker
@@ -120,13 +120,6 @@ def gpu_power_watts(
     return readings
 
 
-def _number(value: str) -> float | None:
-    try:
-        return float(value)
-    except ValueError:
-        return None
-
-
 def gpu_readings(
     host: Host | None = None, vendor: GpuVendor = NVIDIA, amd_limits: dict[int, float | None] | None = None
 ) -> list[GpuReading]:
@@ -142,7 +135,7 @@ def gpu_readings(
         values = [value.strip() for value in line.split(",")]
         if len(values) != 5 or not values[0].isdigit():
             continue
-        readings.append(GpuReading(int(values[0]), *(_number(value) for value in values[1:])))
+        readings.append(GpuReading(int(values[0]), *(smi_number(value) for value in values[1:])))
     if not readings:
         raise PowerReadingUnavailable(command, "reported no GPUs")
     return readings
@@ -180,7 +173,7 @@ def _amd_json(args: tuple[str, ...], host: Host | None) -> dict[int, dict]:
 
 def _first_number(*values) -> float | None:
     """The first of *values* amd-smi reports as a number, skipping N/A."""
-    return next((number for value in values if (number := amd_smi_number(value)) is not None), None)
+    return next((number for value in values if (number := smi_number(value)) is not None), None)
 
 
 def amd_power_limits(host: Host | None = None) -> dict[int, float | None]:
