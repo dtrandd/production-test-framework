@@ -15,7 +15,8 @@ TRANSFER_TITLE = "KV cache transfers (NIXL)"
 
 TRANSFER_CAPTION = (
     "vLLM counts each transfer on the decode worker that pulls a request's KV cache from a prefill "
-    "worker. GB/s is the data moved over the time spent transferring, not over the whole run."
+    "worker. Transfers overlap, so their summed time can exceed the run; GB/s per transfer is the data "
+    "moved over that summed time."
 )
 
 
@@ -65,7 +66,7 @@ def report_kv_cache(reporter, stats: Sequence[WorkerKvStats]) -> None:
         reporter.table(["worker", "mean %", "p90 %", "max %"], usage, title=USAGE_TITLE)
     if transfers := kv_transfer_rows(stats):
         reporter.table(
-            ["worker", "transfers", "GB moved", "transfer time (s)", "GB/s while transferring", "failed"],
+            ["worker", "transfers", "GB moved", "summed transfer time (s)", "GB/s per transfer", "failed"],
             transfers,
             title=TRANSFER_TITLE,
         )

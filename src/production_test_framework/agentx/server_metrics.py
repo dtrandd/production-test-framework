@@ -43,7 +43,7 @@ class WorkerKvStats:
 
     @property
     def transfer_rate(self) -> float | None:
-        """Bytes per second while transferring, or None without any transfer time."""
+        """Bytes per second of transfer, over the summed time of transfers that may overlap; None without any."""
         return self.bytes_transferred / self.transfer_seconds if self.transfer_seconds > 0 else None
 
 
