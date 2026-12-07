@@ -7,12 +7,14 @@ need no privileges, and whole-server wall power from the BMC through ``ipmitool`
 note which GPUs prefill and which decode.
 """
 
+import math
 import re
 import shlex
 import statistics
 import threading
 import time
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
@@ -281,40 +283,57 @@ class PowerSampler:
         self._gpu_roles: dict[int, str] = {}
         self._worker_roles: dict[str, str] = {}
 
-    def _worker_readings(self) -> list[WorkerReading]:
-        readings = []
-        for url in self._metrics_urls:
-            try:
-                readings.append(worker_reading(url))
-            except MetricsUnavailable as exc:
-                self._errors.setdefault("metrics", f"vLLM metrics: {exc}")
-        return readings
-
-    def _sample(self) -> None:
-        self._samples += 1
-        seconds = time.monotonic() - self._started
-        readings: list[GpuReading] = []
+    def _gpu_readings(self) -> list[GpuReading]:
         try:
             # The caps are static: read them once, not every interval.
             if self._vendor is AMD and self._amd_limits is None:
                 self._amd_limits = amd_power_limits(self._host)
-            readings = gpu_readings(self._host, self._vendor, self._amd_limits)
-            self._gpu_count = len(readings)
-            self._limits = [reading.limit_w for reading in readings if reading.limit_w is not None]
+            return gpu_readings(self._host, self._vendor, self._amd_limits)
         except PowerReadingUnavailable as exc:
             self._errors.setdefault("gpu", str(exc))
-        if (workers := self._worker_readings()) or readings:
-            self._timeline.append(GpuSample(seconds, tuple(readings), tuple(workers)))
-        if self._server:
-            try:
-                self._wall.append(server_power_watts(self._host))
-            except PowerReadingUnavailable as exc:
-                self._errors.setdefault("server", str(exc))
+            return []
+
+    def _worker_reading(self, url: str) -> WorkerReading | None:
+        try:
+            return worker_reading(url)
+        except MetricsUnavailable as exc:
+            self._errors.setdefault("metrics", f"vLLM metrics: {exc}")
+            return None
+
+    def _server_watts(self) -> float | None:
+        try:
+            return server_power_watts(self._host)
+        except PowerReadingUnavailable as exc:
+            self._errors.setdefault("server", str(exc))
+            return None
+
+    def _sample(self) -> None:
+        """One sample, its readings taken at once so a slow one does not hold up the others."""
+        self._samples += 1
+        seconds = time.monotonic() - self._started
+        with ThreadPoolExecutor(max_workers=2 + len(self._metrics_urls), thread_name_prefix="power-reading") as pool:
+            gpus = pool.submit(self._gpu_readings)
+            server = pool.submit(self._server_watts) if self._server else None
+            workers = [pool.submit(self._worker_reading, url) for url in self._metrics_urls]
+            readings = gpus.result()
+            worker_readings = [reading for future in workers if (reading := future.result()) is not None]
+            watts = server.result() if server is not None else None
+        if readings:
+            self._gpu_count = len(readings)
+            self._limits = [reading.limit_w for reading in readings if reading.limit_w is not None]
+        if readings or worker_readings:
+            self._timeline.append(GpuSample(seconds, tuple(readings), tuple(worker_readings)))
+        if watts is not None:
+            self._wall.append(watts)
 
     def _run(self) -> None:
+        due = time.monotonic()
         while not self._stop.is_set():
             self._sample()
-            self._stop.wait(self._interval)
+            now = time.monotonic()
+            # Keep to the interval's marks; a sample that overran skips the ones it missed.
+            due += self._interval * max(1, math.ceil((now - due) / self._interval))
+            self._stop.wait(max(0.0, due - now))
 
     def start(self, workers: Sequence[VllmWorker] = ()) -> None:
         """Sample until :meth:`stop`, reading each of the vLLM *workers*' metrics too."""
