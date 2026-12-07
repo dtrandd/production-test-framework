@@ -52,16 +52,6 @@ def _patched(*results):
     return patch("production_test_framework.host.run_command", side_effect=list(results))
 
 
-def _by_command(gpu: list[CommandResult], server: list[CommandResult] = ()):
-    """Answer nvidia-smi and ipmitool from their own queues, as the sampler reads them at once."""
-    queues = {"nvidia-smi": list(gpu), "ipmitool": list(server)}
-
-    def run(argv, *args, **kwargs):
-        return queues["ipmitool" if "ipmitool" in argv else "nvidia-smi"].pop(0)
-
-    return patch("production_test_framework.host.run_command", side_effect=run)
-
-
 def amd_power_limits_from(text: str) -> dict[int, float | None]:
     with _patched(CommandResult(0, text, "")):
         return amd_power_limits()
@@ -142,21 +132,17 @@ class TestServerPower:
 class TestPowerSampler:
     def test_summarises_gpu_and_server_samples(self):
         sampler = PowerSampler(server=True)
-        with _by_command(
-            [
-                CommandResult(0, "0, 10, 70, 50, 5\n1, 20, 70, 70, 15", ""),
-                CommandResult(0, "0, 30, 70, 90, 25\n1, 40, 70, 100, 35", ""),
-            ],
-            [
-                CommandResult(0, DCMI_OUTPUT, ""),
-                CommandResult(
-                    0,
-                    DCMI_OUTPUT.replace(
-                        "Instantaneous power reading:                   225", "Instantaneous power reading: 275"
-                    ),
-                    "",
+        with _patched(
+            CommandResult(0, "0, 10, 70, 50, 5\n1, 20, 70, 70, 15", ""),
+            CommandResult(0, DCMI_OUTPUT, ""),
+            CommandResult(0, "0, 30, 70, 90, 25\n1, 40, 70, 100, 35", ""),
+            CommandResult(
+                0,
+                DCMI_OUTPUT.replace(
+                    "Instantaneous power reading:                   225", "Instantaneous power reading: 275"
                 ),
-            ],
+                "",
+            ),
         ):
             sampler._sample()
             sampler._sample()
@@ -180,7 +166,7 @@ class TestPowerSampler:
         sampler = PowerSampler(server=True)
         failure = CommandResult(1, "", "sudo: a password is required")
         reading = CommandResult(0, "0, 10, 70, 0, 0", "")
-        with _by_command([reading, reading], [failure, failure]):
+        with _patched(reading, failure, reading, failure):
             sampler._sample()
             sampler._sample()
         summary = sampler.stop()

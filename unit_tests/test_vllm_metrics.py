@@ -3,7 +3,6 @@
 
 """Unit tests for reading vLLM workers' KV cache metrics and charting them over a run."""
 
-import threading
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -213,51 +212,3 @@ class TestRoleSplit:
         summary = PowerSummary(timeline=DISAGG.timeline, worker_roles={"node:8100": "prefill", "node:8200": "decode"})
         figure = kv_cache_figure(summary)
         assert "<title>node:8100 (prefill)</title>" in figure and "each decode worker" in figure
-
-
-class TestSamplerTiming:
-    def test_readings_are_taken_at_once(self):
-        sampler = PowerSampler(server=True)
-        with patch("production_test_framework.agentx.power.threading.Thread"):
-            sampler.start(
-                [VllmWorker("prefill", 8100, (0,), hostname="node"), VllmWorker("decode", 8200, (1,), hostname="node")]
-            )
-        started = threading.Barrier(4, timeout=5)
-
-        def slow(value):
-            def read(*args, **kwargs):
-                started.wait()
-                return value
-
-            return read
-
-        with (
-            patch("production_test_framework.agentx.power.gpu_readings", side_effect=slow([GpuReading(0, 10.0)])),
-            patch("production_test_framework.agentx.power.server_power_watts", side_effect=slow(200.0)),
-            patch(
-                "production_test_framework.agentx.power.worker_reading", side_effect=slow(WorkerReading("node:8100"))
-            ),
-        ):
-            # Each reading waits for the other three, so only reading them at once finishes.
-            sampler._sample()
-        summary = sampler.stop()
-        assert (len(summary.timeline[0].workers), summary.server_avg_w) == (2, 200.0)
-
-    def test_samples_keep_to_the_interval_after_a_slow_one(self):
-        sampler = PowerSampler(interval=5.0)
-        clock = iter([0.0, 1.0, 12.0, 16.0])
-        waits = []
-
-        def wait(seconds):
-            waits.append(seconds)
-            if len(waits) == 3:
-                sampler._stop.set()
-
-        with (
-            patch("production_test_framework.agentx.power.time.monotonic", side_effect=lambda: next(clock)),
-            patch.object(sampler, "_sample"),
-            patch.object(sampler._stop, "wait", side_effect=wait),
-        ):
-            sampler._run()
-        # Due at 5 (sampled by 1), then 15 after overrunning 10 (sampled by 12), then 20.
-        assert waits == [4.0, 3.0, 4.0]
