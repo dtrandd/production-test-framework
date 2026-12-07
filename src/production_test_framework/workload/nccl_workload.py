@@ -18,6 +18,7 @@ import re
 from dataclasses import dataclass, field
 from enum import Enum
 
+from production_test_framework.gpus import smi_number
 from production_test_framework.ssh import CommandResult
 from production_test_framework.workload.command_workload import CommandWorkload, WorkloadCancelled
 from production_test_framework.workload.docker_mixin import DockerContainerMixin
@@ -97,13 +98,6 @@ _AVG_BW_RE = re.compile(r"#\s*Avg bus bandwidth\s*:\s*([0-9.]+)")
 _OUT_OF_BOUNDS_RE = re.compile(r"#\s*Out of bounds values\s*:\s*(\d+)")
 
 
-def _to_float(value: str) -> float | None:
-    try:
-        return float(value)
-    except ValueError:
-        return None
-
-
 def _to_int(value: str) -> int | None:
     try:
         return int(value)
@@ -128,7 +122,7 @@ def parse_nccl_output(output: str, test: str = "") -> NcclTestResult:
 
         if stripped.startswith("#"):
             if (avg := _AVG_BW_RE.search(stripped)) is not None:
-                result.avg_bus_bandwidth_gbps = _to_float(avg.group(1))
+                result.avg_bus_bandwidth_gbps = smi_number(avg.group(1))
             elif (oob := _OUT_OF_BOUNDS_RE.search(stripped)) is not None:
                 result.out_of_bounds_errors = _to_int(oob.group(1))
             continue
@@ -151,9 +145,9 @@ def parse_nccl_output(output: str, test: str = "") -> NcclTestResult:
                     count=count,
                     dtype=dtype,
                     in_place=in_place,
-                    time_us=_to_float(time_us),
-                    algbw_gbps=_to_float(algbw),
-                    busbw_gbps=_to_float(busbw),
+                    time_us=smi_number(time_us),
+                    algbw_gbps=smi_number(algbw),
+                    busbw_gbps=smi_number(busbw),
                     wrong=_to_int(wrong),
                 )
             )

@@ -78,14 +78,15 @@ def amd_smi_json(host: Host | None, *args: str, timeout: int = 30) -> list[dict[
 
 def smi_number(value: Any) -> float | None:
     """
-    A number as nvidia-smi or amd-smi prints one: ``{"value": 300, "unit": "W"}``, ``"300 W"``,
-    ``"45.67"``, ``300``; None for ``[N/A]``, ``N/A`` or anything else that is not a number.
+    A number as a tool such as nvidia-smi, amd-smi or nccl-tests prints one: ``{"value": 300, "unit":
+    "W"}``, ``"300 W"``, ``"45.67"``, ``"1.5e+03"``, ``300``; None for ``[N/A]``, ``N/A`` or anything
+    else that is not a number.
     """
     if isinstance(value, dict):
         value = value.get("value")
     if isinstance(value, int | float):
         return float(value)
-    match = re.match(r"\s*(\d+(?:\.\d+)?)", str(value or ""))
+    match = re.match(r"\s*(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)", str(value or ""))
     return float(match.group(1)) if match else None
 
 
