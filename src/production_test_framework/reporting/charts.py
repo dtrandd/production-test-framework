@@ -255,6 +255,9 @@ _LINE_H = 180
 _LINE_PAD = (44, 12, 10, 30)  # left, right, top, bottom
 
 
+#: Gridline spacing on a 0-100% timeline panel.
+_PERCENT_STEP = 10
+
 #: A timeline's line: ``(label, [(seconds, value)], css class)``.
 Line = tuple[str, list[tuple[float, float]], str]
 
@@ -274,10 +277,26 @@ def _timeline_panel(title: str, unit: str, lines: list[Line], y_top: float) -> s
     ]
     base = top + height
     minutes = html.escape(format_number(end / 60, significant=2))
+    if unit == "%" and top_value == 100:
+        steps = range(_PERCENT_STEP, 100 + _PERCENT_STEP, _PERCENT_STEP)
+    else:
+        steps = ()
+    grid = "".join(
+        f"<line class='cg' x1='{left}' y1='{(y := base - pct / 100 * height):.1f}' x2='{left + width}' y2='{y:.1f}'/>"
+        f"<text class='cl' x='{left - 4}' y='{y:.1f}'>{pct}</text>"
+        for pct in steps
+    )
+    y_top_label = (
+        ""
+        if steps
+        else (
+            f"<text class='cl' x='{left - 4}' y='{top}'>{html.escape(format_number(top_value, significant=3))}</text>"
+        )
+    )
     axes = (
-        f"<line class='ca' x1='{left}' y1='{base}' x2='{left + width}' y2='{base}'/>"
+        f"{grid}<line class='ca' x1='{left}' y1='{base}' x2='{left + width}' y2='{base}'/>"
         f"<line class='ca' x1='{left}' y1='{top}' x2='{left}' y2='{base}'/>"
-        f"<text class='cl' x='{left - 4}' y='{top}'>{html.escape(format_number(top_value, significant=3))}</text>"
+        f"{y_top_label}"
         f"<text class='cl' x='{left - 4}' y='{base}'>0</text>"
         f"<text class='cv' x='{left}' y='{base + 12}'>0</text>"
         f"<text class='cl' x='{left + width}' y='{base + 12}'>{minutes}</text>"

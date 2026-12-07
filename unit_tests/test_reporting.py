@@ -87,6 +87,12 @@ class TestTimelineLegendFilter:
         assert "checkbox" not in styled_timeline_figure(panel, [("custom", "each GPU"), ("cs4", "mean")])
         assert "checkbox" not in styled_timeline_figure(panel, [("cs1", "each GPU")])
 
+    def test_a_percent_panel_has_a_gridline_every_ten_percent(self):
+        busy = styled_timeline_figure([("Busy", "%", [("GPU 0", _POINTS, "cs1")], 100.0)], [("cs1", "each GPU")])
+        power = styled_timeline_figure([("Power", "W", [("GPU 0", _POINTS, "cs1")], 300.0)], [("cs1", "each GPU")])
+        assert busy.count("class='cg'") == 10 and ">50</text>" in busy
+        assert "class='cg'" not in power
+
     def test_the_stylesheet_hides_each_filterable_class(self):
         css = resources.files("production_test_framework.reporting").joinpath("report.css").read_text()
         for css_class in FILTERABLE_LINES:
