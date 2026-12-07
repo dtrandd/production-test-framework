@@ -73,6 +73,18 @@ a.top { color:var(--muted); font-size:.8rem; text-decoration:none; }
 .chart .cp4, .chart .cd4 { fill:none; stroke-width:2; stroke-linejoin:round; }
 .chart .cp1, .chart .cp4 { stroke:#257de0; } .chart .cd1, .chart .cd4 { stroke:#e0621f; }
 @media (prefers-color-scheme: dark) { .chart .cp1, .chart .cp4 { stroke:#338ced; } .chart .cd1, .chart .cd4 { stroke:#e76624; } }
+.legend { display:flex; flex-wrap:wrap; align-items:center; gap:.3rem 1.2rem; font-size:.85rem; margin-bottom:.6rem; }
+.legend label { display:inline-flex; align-items:center; gap:.4rem; cursor:pointer; }
+.legend label svg { width:20px; height:10px; }
+.legend input { margin:0; accent-color:var(--fg); }
+.legend .hint { color:var(--muted); font-size:.78rem; }
+.timeline:has(input:checked) .legend label:not(:has(input:checked)) { opacity:.45; }
+.timeline:has(input:checked):has(input[value=cs1]:not(:checked)) .charts .cs1{display:none}
+.timeline:has(input:checked):has(input[value=cs4]:not(:checked)) .charts .cs4{display:none}
+.timeline:has(input:checked):has(input[value=cp1]:not(:checked)) .charts .cp1{display:none}
+.timeline:has(input:checked):has(input[value=cp4]:not(:checked)) .charts .cp4{display:none}
+.timeline:has(input:checked):has(input[value=cd1]:not(:checked)) .charts .cd1{display:none}
+.timeline:has(input:checked):has(input[value=cd4]:not(:checked)) .charts .cd4{display:none}
 @media (max-width:640px) {
   body { padding:1.25rem 1rem; }
   header.masthead .logo svg, header.masthead .logo img { height:34px; }

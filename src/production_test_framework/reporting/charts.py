@@ -9,7 +9,14 @@ from collections.abc import Callable
 
 from .formatting import format_number
 
-__all__ = ["Line", "latency_percentile_figure", "scatter_figure", "styled_timeline_figure", "timeline_figure"]
+__all__ = [
+    "FILTERABLE_LINES",
+    "Line",
+    "latency_percentile_figure",
+    "scatter_figure",
+    "styled_timeline_figure",
+    "timeline_figure",
+]
 
 LATENCY_FAMILIES = (
     ("ttft", "TTFT", "time to first token"),
@@ -285,19 +292,22 @@ def _timeline_panel(title: str, unit: str, lines: list[Line], y_top: float) -> s
     )
 
 
+#: Line classes the legend can filter by; report.css hides each one whose box is clear while another is ticked.
+FILTERABLE_LINES = ("cs1", "cs4", "cp1", "cp4", "cd1", "cd4")
+
+
 def _timeline_legend(entries: list[tuple[str, str]]) -> str:
-    marks, x = [], 2
+    """A legend whose entries are checkboxes: ticking some shows only their lines in the figure's panels."""
+    filterable = all(css in FILTERABLE_LINES for css, _ in entries) and len(entries) > 1
+    items = []
     for css, label in entries:
-        marks.append(
-            f"<line class='{css}' x1='{x}' y1='9' x2='{x + 20}' y2='9'/>"
-            f"<text class='cv' x='{x + 26}' y='9'>{html.escape(label)}</text>"
+        box = f"<input type='checkbox' value='{html.escape(css)}'>" if filterable else ""
+        items.append(
+            f"<label>{box}<svg viewBox='0 0 20 10' aria-hidden='true'>"
+            f"<line class='{html.escape(css)}' x1='0' y1='5' x2='20' y2='5'/></svg>{html.escape(label)}</label>"
         )
-        # About 6px a character at the legend's 10px font.
-        x += 26 + 6 * len(label) + 20
-    width = x - 18
-    # Drawn 1.4x so its text matches the panels' scaled-up labels, as the scatter legend is.
-    size = f"viewBox='0 0 {width} 18' style='width:{width * 1.4:.0f}px'"
-    return f"<div class='chart'><svg {size} role='img' aria-label='legend'>{''.join(marks)}</svg></div>"
+    hint = "<span class='hint'>Tick entries to show only those lines.</span>" if filterable else ""
+    return f"<div class='chart legend' role='group' aria-label='legend'>{''.join(items)}{hint}</div>"
 
 
 def styled_timeline_figure(panels: list[tuple[str, str, list[Line], float]], legend: list[tuple[str, str]]) -> str:
@@ -305,12 +315,12 @@ def styled_timeline_figure(panels: list[tuple[str, str, list[Line], float]], leg
     Line charts over a run, one per ``(title, unit, lines, y_top)`` panel, each line drawn in order
     in its own css class, under a legend of ``(css class, label)``. The y axis runs from 0 to *y_top*
     or the highest value. Panels with no line of two points are left out, and "" is returned when
-    none remain.
+    none remain. When every class is in :data:`FILTERABLE_LINES`, the legend's entries filter the lines.
     """
     drawn = [_timeline_panel(*panel) for panel in panels if any(len(points) >= 2 for _, points, _ in panel[2])]
     if not drawn:
         return ""
-    return f"{_timeline_legend(legend)}<div class='charts'>{''.join(drawn)}</div>"
+    return f"<div class='timeline'>{_timeline_legend(legend)}<div class='charts'>{''.join(drawn)}</div></div>"
 
 
 def timeline_figure(
