@@ -464,7 +464,7 @@ def report_agentx_result(
             reporter.note(f"AgentX artifacts: {display_path(agentx.run_dir)}")
             _report_agentx_tables(reporter, agentx, result.runtime)
             report_power(reporter, power)
-            report_kv_cache(reporter, worker_kv_stats(agentx.artifact_dir))
+            report_kv_cache(reporter, worker_kv_stats(agentx.artifact_dir), power.worker_roles if power else None)
             if economics is not None and agentx.scored:
                 _report_agentx_economics_tables(reporter, agentx.scored, economics)
             _report_agentx_figures(reporter, agentx)

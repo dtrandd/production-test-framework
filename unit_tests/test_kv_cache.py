@@ -98,6 +98,26 @@ class TestKvCacheReport:
         assert [call.kwargs["title"] for call in reporter.table.call_args_list] == [USAGE_TITLE, TRANSFER_TITLE]
         assert "decode worker" in reporter.note.call_args.args[0]
 
+    def test_a_disaggregated_run_names_each_workers_role(self, tmp_path):
+        reporter = MagicMock()
+        stats = worker_kv_stats(_export(tmp_path, DISAGG))
+        report_kv_cache(reporter, stats, {"node:8100": "prefill", "node:8200": "decode"})
+        usage, transfers = reporter.table.call_args_list
+        assert usage.args[0][:2] == ["role", "worker"] and transfers.args[0][:2] == ["role", "worker"]
+        assert [row[:2] for row in usage.args[1]] == [["prefill", "node:8100"], ["decode", "node:8200"]]
+        assert transfers.args[1] == [["decode", "node:8200", "30", "90.0", "4.5", "20.0", "1"]]
+
+    def test_the_total_row_leaves_the_role_blank(self):
+        stats = [WorkerKvStats(f"node:820{i}", transfers=1, bytes_transferred=1e9, transfer_seconds=1) for i in (0, 1)]
+        roles = {"node:8200": "decode", "node:8201": "decode"}
+        assert kv_transfer_rows(stats, roles)[-1][:2] == ["", "all workers"]
+
+    def test_an_aggregated_server_gets_no_role_column(self, tmp_path):
+        reporter = MagicMock()
+        usage = {"vllm:kv_cache_usage_perc": DISAGG["vllm:kv_cache_usage_perc"]}
+        report_kv_cache(reporter, worker_kv_stats(_export(tmp_path, usage)), {"node:8100": "server"})
+        assert reporter.table.call_args.args[0][0] == "worker"
+
     def test_nothing_without_stats(self):
         reporter = MagicMock()
         report_kv_cache(reporter, [])
