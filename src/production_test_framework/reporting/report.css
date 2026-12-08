@@ -64,8 +64,28 @@ a.top { color:var(--muted); font-size:.8rem; text-decoration:none; }
 .chart .cl { fill:var(--muted); font-size:10px; text-anchor:end; dominant-baseline:middle; }
 .chart .cv { fill:var(--fg); font-size:10px; dominant-baseline:middle; font-variant-numeric:tabular-nums; }
 .chart .ca { stroke:var(--rule); stroke-width:1; }
+.chart .cg { stroke:var(--rule); stroke-width:1; stroke-opacity:.6; }
 .chart .cb0 { fill:var(--c0); } .chart .cb1 { fill:var(--c1); } .chart .cb2 { fill:var(--c2); }
 .chart .cb3 { fill:var(--c3); } .chart .cb4 { fill:var(--c4); }
+.chart .cs1 { fill:none; stroke:var(--c1); stroke-width:1; stroke-opacity:.55; }
+.chart .cs4 { fill:none; stroke:var(--c4); stroke-width:2; stroke-linejoin:round; }
+@media (prefers-color-scheme: dark) { .chart .cs1 { stroke:var(--c3); } .chart .cs4 { stroke:var(--c0); } }
+.chart .cp1, .chart .cd1 { fill:none; stroke-width:1; stroke-opacity:.45; }
+.chart .cp4, .chart .cd4 { fill:none; stroke-width:2; stroke-linejoin:round; }
+.chart .cp1, .chart .cp4 { stroke:#257de0; } .chart .cd1, .chart .cd4 { stroke:#e0621f; }
+@media (prefers-color-scheme: dark) { .chart .cp1, .chart .cp4 { stroke:#338ced; } .chart .cd1, .chart .cd4 { stroke:#e76624; } }
+.legend { display:flex; flex-wrap:wrap; align-items:center; gap:.3rem 1.2rem; font-size:.85rem; margin-bottom:.6rem; }
+.legend label { display:inline-flex; align-items:center; gap:.4rem; cursor:pointer; }
+.legend label svg { width:20px; height:10px; }
+.legend input { margin:0; accent-color:var(--fg); }
+.legend .hint { color:var(--muted); font-size:.78rem; }
+.timeline:has(input:checked) .legend label:not(:has(input:checked)) { opacity:.45; }
+.timeline:has(input:checked):has(input[value=cs1]:not(:checked)) .charts .cs1{display:none}
+.timeline:has(input:checked):has(input[value=cs4]:not(:checked)) .charts .cs4{display:none}
+.timeline:has(input:checked):has(input[value=cp1]:not(:checked)) .charts .cp1{display:none}
+.timeline:has(input:checked):has(input[value=cp4]:not(:checked)) .charts .cp4{display:none}
+.timeline:has(input:checked):has(input[value=cd1]:not(:checked)) .charts .cd1{display:none}
+.timeline:has(input:checked):has(input[value=cd4]:not(:checked)) .charts .cd4{display:none}
 @media (max-width:640px) {
   body { padding:1.25rem 1rem; }
   header.masthead .logo svg, header.masthead .logo img { height:34px; }

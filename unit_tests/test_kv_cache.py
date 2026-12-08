@@ -1,0 +1,124 @@
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Delos Data, Inc.
+
+"""Unit tests for the vLLM workers' KV cache usage and transfers."""
+
+import json
+from unittest.mock import MagicMock
+
+import pytest
+
+from production_test_framework.agentx.server_metrics import SERVER_METRICS_FILE, WorkerKvStats, worker_kv_stats
+from production_test_framework.reporting.kv_cache import (
+    TRANSFER_TITLE,
+    USAGE_TITLE,
+    kv_cache_usage_rows,
+    kv_transfer_rows,
+    report_kv_cache,
+)
+
+PREFILL = "http://node:8100/metrics"
+DECODE = "http://node:8200/metrics"
+
+
+def _series(url: str, **stats) -> dict:
+    return {"endpoint_url": url, "labels": {"engine": "0"}, "stats": stats}
+
+
+def _export(tmp_path, metrics: dict):
+    (tmp_path / SERVER_METRICS_FILE).write_text(json.dumps({"metrics": metrics, "warmup_metrics": {"ignored": {}}}))
+    return tmp_path
+
+
+DISAGG = {
+    "vllm:kv_cache_usage_perc": {
+        "series": [_series(PREFILL, avg=0.2, p90=0.7, max=0.75), _series(DECODE, avg=0.3, p90=0.83, max=0.9986)]
+    },
+    "vllm:nixl_bytes_transferred": {"series": [_series(PREFILL, count=0), _series(DECODE, count=30, sum=9.0e10)]},
+    "vllm:nixl_xfer_time_seconds": {"series": [_series(PREFILL, count=0), _series(DECODE, count=30, sum=4.5)]},
+    "vllm:nixl_num_failed_transfers": {"series": [_series(PREFILL, total=0.0), _series(DECODE, total=1.0)]},
+}
+
+
+class TestWorkerKvStats:
+    def test_reads_usage_and_transfers_by_endpoint(self, tmp_path):
+        prefill, decode = worker_kv_stats(_export(tmp_path, DISAGG))
+        assert prefill == WorkerKvStats("node:8100", 20.0, 70.0, 75.0)
+        assert (decode.endpoint, decode.transfers, decode.bytes_transferred, decode.failed_transfers) == (
+            "node:8200",
+            30,
+            9.0e10,
+            1,
+        )
+        assert decode.usage_max_pct == pytest.approx(99.86)
+        assert decode.transfer_rate == pytest.approx(2.0e10)
+
+    def test_averages_engines_but_keeps_the_highest_max(self, tmp_path):
+        usage = {"series": [_series(PREFILL, avg=0.2, max=0.5), _series(PREFILL, avg=0.4, max=0.9)]}
+        (worker,) = worker_kv_stats(_export(tmp_path, {"vllm:kv_cache_usage_perc": usage}))
+        assert (worker.usage_avg_pct, worker.usage_max_pct) == (pytest.approx(30.0), pytest.approx(90.0))
+
+    def test_no_export_or_a_broken_one_gives_nothing(self, tmp_path):
+        assert worker_kv_stats(tmp_path) == []
+        (tmp_path / SERVER_METRICS_FILE).write_text("{not json")
+        assert worker_kv_stats(tmp_path) == []
+
+    def test_no_transfer_time_has_no_rate(self):
+        assert WorkerKvStats("node:8100").transfer_rate is None
+
+
+class TestKvCacheReport:
+    def test_usage_rows_are_percent_to_one_decimal(self, tmp_path):
+        assert kv_cache_usage_rows(worker_kv_stats(_export(tmp_path, DISAGG))) == [
+            ["node:8100", "20.0", "70.0", "75.0"],
+            ["node:8200", "30.0", "83.0", "99.9"],
+        ]
+
+    def test_transfer_rows_skip_workers_that_moved_nothing(self, tmp_path):
+        assert kv_transfer_rows(worker_kv_stats(_export(tmp_path, DISAGG))) == [
+            ["node:8200", "30", "90.0", "4.5", "20.0", "1"]
+        ]
+
+    def test_several_decode_workers_get_a_total_row(self):
+        stats = [
+            WorkerKvStats(f"node:820{i}", transfers=10, bytes_transferred=2e10, transfer_seconds=1) for i in (0, 1)
+        ]
+        assert kv_transfer_rows(stats)[-1] == ["all workers", "20", "40.0", "2.0", "20.0", "0"]
+
+    def test_an_aggregated_run_gets_only_the_usage_table(self, tmp_path):
+        reporter = MagicMock()
+        usage = {"vllm:kv_cache_usage_perc": DISAGG["vllm:kv_cache_usage_perc"]}
+        report_kv_cache(reporter, worker_kv_stats(_export(tmp_path, usage)))
+        assert [call.kwargs["title"] for call in reporter.table.call_args_list] == [USAGE_TITLE]
+        reporter.note.assert_not_called()
+
+    def test_a_disaggregated_run_gets_both_tables_and_the_caption(self, tmp_path):
+        reporter = MagicMock()
+        report_kv_cache(reporter, worker_kv_stats(_export(tmp_path, DISAGG)))
+        assert [call.kwargs["title"] for call in reporter.table.call_args_list] == [USAGE_TITLE, TRANSFER_TITLE]
+        assert "decode worker" in reporter.note.call_args.args[0]
+
+    def test_a_disaggregated_run_names_each_workers_role(self, tmp_path):
+        reporter = MagicMock()
+        stats = worker_kv_stats(_export(tmp_path, DISAGG))
+        report_kv_cache(reporter, stats, {"node:8100": "prefill", "node:8200": "decode"})
+        usage, transfers = reporter.table.call_args_list
+        assert usage.args[0][:2] == ["role", "worker"] and transfers.args[0][:2] == ["role", "worker"]
+        assert [row[:2] for row in usage.args[1]] == [["prefill", "node:8100"], ["decode", "node:8200"]]
+        assert transfers.args[1] == [["decode", "node:8200", "30", "90.0", "4.5", "20.0", "1"]]
+
+    def test_the_total_row_leaves_the_role_blank(self):
+        stats = [WorkerKvStats(f"node:820{i}", transfers=1, bytes_transferred=1e9, transfer_seconds=1) for i in (0, 1)]
+        roles = {"node:8200": "decode", "node:8201": "decode"}
+        assert kv_transfer_rows(stats, roles)[-1][:2] == ["", "all workers"]
+
+    def test_an_aggregated_server_gets_no_role_column(self, tmp_path):
+        reporter = MagicMock()
+        usage = {"vllm:kv_cache_usage_perc": DISAGG["vllm:kv_cache_usage_perc"]}
+        report_kv_cache(reporter, worker_kv_stats(_export(tmp_path, usage)), {"node:8100": "server"})
+        assert reporter.table.call_args.args[0][0] == "worker"
+
+    def test_nothing_without_stats(self):
+        reporter = MagicMock()
+        report_kv_cache(reporter, [])
+        reporter.table.assert_not_called()

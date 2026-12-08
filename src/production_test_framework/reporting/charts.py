@@ -9,7 +9,14 @@ from collections.abc import Callable
 
 from .formatting import format_number
 
-__all__ = ["latency_percentile_figure", "scatter_figure"]
+__all__ = [
+    "FILTERABLE_LINES",
+    "Line",
+    "latency_percentile_figure",
+    "scatter_figure",
+    "styled_timeline_figure",
+    "timeline_figure",
+]
 
 LATENCY_FAMILIES = (
     ("ttft", "TTFT", "time to first token"),
@@ -241,3 +248,113 @@ def scatter_figure(
     kinds = {current for panel in panels for *_, current in panel[3]}
     entries = [(name, current) for name, current in ((legend[0], True), (legend[1], False)) if current in kinds]
     return f"{_scatter_legend(entries)}<div class='charts'>{''.join(drawn)}</div>"
+
+
+_LINE_W = 360
+_LINE_H = 180
+_LINE_PAD = (44, 12, 10, 30)  # left, right, top, bottom
+
+
+#: Gridline spacing on a 0-100% timeline panel.
+_PERCENT_STEP = 10
+
+#: A timeline's line: ``(label, [(seconds, value)], css class)``.
+Line = tuple[str, list[tuple[float, float]], str]
+
+
+def _timeline_panel(title: str, unit: str, lines: list[Line], y_top: float) -> str:
+    left, right, top, bottom = _LINE_PAD
+    width, height = _LINE_W - left - right, _LINE_H - top - bottom
+    end = max(x for _, points, _ in lines for x, _ in points) or 1.0
+    top_value = max([y_top, *(y for _, points, _ in lines for _, y in points)]) or 1.0
+
+    def path(points: list[tuple[float, float]]) -> str:
+        return " ".join(f"{left + x / end * width:.1f},{top + height - y / top_value * height:.1f}" for x, y in points)
+
+    marks = [
+        f"<polyline class='{css}' points='{path(points)}'><title>{html.escape(label)}</title></polyline>"
+        for label, points, css in lines
+    ]
+    base = top + height
+    minutes = html.escape(format_number(end / 60, significant=2))
+    if unit == "%" and top_value == 100:
+        steps = range(_PERCENT_STEP, 100 + _PERCENT_STEP, _PERCENT_STEP)
+    else:
+        steps = ()
+    grid = "".join(
+        f"<line class='cg' x1='{left}' y1='{(y := base - pct / 100 * height):.1f}' x2='{left + width}' y2='{y:.1f}'/>"
+        f"<text class='cl' x='{left - 4}' y='{y:.1f}'>{pct}</text>"
+        for pct in steps
+    )
+    y_top_label = (
+        ""
+        if steps
+        else (
+            f"<text class='cl' x='{left - 4}' y='{top}'>{html.escape(format_number(top_value, significant=3))}</text>"
+        )
+    )
+    axes = (
+        f"{grid}<line class='ca' x1='{left}' y1='{base}' x2='{left + width}' y2='{base}'/>"
+        f"<line class='ca' x1='{left}' y1='{top}' x2='{left}' y2='{base}'/>"
+        f"{y_top_label}"
+        f"<text class='cl' x='{left - 4}' y='{base}'>0</text>"
+        f"<text class='cv' x='{left}' y='{base + 12}'>0</text>"
+        f"<text class='cl' x='{left + width}' y='{base + 12}'>{minutes}</text>"
+        f"<text class='cv' x='{left + width / 2}' y='{base + 24}' text-anchor='middle'>minutes into the run</text>"
+    )
+    return (
+        "<figure class='chart'>"
+        f"<figcaption class='above'><b>{html.escape(title)}</b> ({html.escape(unit)})</figcaption>"
+        f"<svg viewBox='0 0 {_LINE_W} {_LINE_H}' role='img' aria-label='{html.escape(title)} over the run'>"
+        f"{axes}{''.join(marks)}</svg>"
+        "</figure>"
+    )
+
+
+#: Line classes the legend can filter by; report.css hides each one whose box is clear while another is ticked.
+FILTERABLE_LINES = ("cs1", "cs4", "cp1", "cp4", "cd1", "cd4")
+
+
+def _timeline_legend(entries: list[tuple[str, str]]) -> str:
+    """A legend whose entries are checkboxes: ticking some shows only their lines in the figure's panels."""
+    filterable = all(css in FILTERABLE_LINES for css, _ in entries) and len(entries) > 1
+    items = []
+    for css, label in entries:
+        box = f"<input type='checkbox' value='{html.escape(css)}'>" if filterable else ""
+        items.append(
+            f"<label>{box}<svg viewBox='0 0 20 10' aria-hidden='true'>"
+            f"<line class='{html.escape(css)}' x1='0' y1='5' x2='20' y2='5'/></svg>{html.escape(label)}</label>"
+        )
+    hint = "<span class='hint'>Tick entries to show only those lines.</span>" if filterable else ""
+    return f"<div class='chart legend' role='group' aria-label='legend'>{''.join(items)}{hint}</div>"
+
+
+def styled_timeline_figure(panels: list[tuple[str, str, list[Line], float]], legend: list[tuple[str, str]]) -> str:
+    """
+    Line charts over a run, one per ``(title, unit, lines, y_top)`` panel, each line drawn in order
+    in its own css class, under a legend of ``(css class, label)``. The y axis runs from 0 to *y_top*
+    or the highest value. Panels with no line of two points are left out, and "" is returned when
+    none remain. When every class is in :data:`FILTERABLE_LINES`, the legend's entries filter the lines.
+    """
+    drawn = [_timeline_panel(*panel) for panel in panels if any(len(points) >= 2 for _, points, _ in panel[2])]
+    if not drawn:
+        return ""
+    return f"<div class='timeline'>{_timeline_legend(legend)}<div class='charts'>{''.join(drawn)}</div></div>"
+
+
+def timeline_figure(
+    panels: list[tuple[str, str, list[tuple[str, list[tuple[float, float]]]], float]],
+    legend: tuple[str, str] = ("each GPU", "mean of the GPUs"),
+) -> str:
+    """
+    Line charts over a run, one per ``(title, unit, lines, y_top)`` panel, under a legend naming the
+    thin and bold lines. *lines* are ``(label, [(seconds, value)])``: each GPU's, drawn thin, then
+    their mean, drawn bold. The y axis runs from 0 to *y_top* or the highest value. Panels with fewer
+    than two points in their mean are left out, and "" is returned when none remain.
+    """
+    styled = [
+        (title, unit, [*((label, points, "cs1") for label, points in lines[:-1]), (*lines[-1], "cs4")], y_top)
+        for title, unit, lines, y_top in panels
+        if lines and len(lines[-1][1]) >= 2
+    ]
+    return styled_timeline_figure(styled, [("cs1", legend[0]), ("cs4", legend[1])])

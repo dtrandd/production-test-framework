@@ -8,7 +8,10 @@ Helpers for SemiAnalysis's AgentX benchmark. The workload itself is
 
 * :mod:`~.gpu_economics` -- per-GPU power and cost inputs, from InferenceX, and the metrics
   they derive.
-* :mod:`~.power` -- GPU and server wall power sampled during a run.
+* :mod:`~.power` -- GPU power and activity, server wall power, and vLLM workers' KV cache use,
+  sampled during a run.
+* :mod:`~.server_metrics` -- each vLLM worker's KV cache usage and transfers, from aiperf's
+  server metrics.
 
 Starting the vLLM server it measures is :mod:`production_test_framework.vllm.server`.
 """
