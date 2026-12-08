@@ -79,6 +79,7 @@ class SwitchType(StrEnum):
     NVIDIA_CUMULUS = "nvidia-cumulus"
     ARISTA_EOS = "arista-eos"
     CISCO_NXOS = "cisco-nxos"
+    OPENCONFIG = "openconfig"
 
 
 class ClusterConfigError(Exception):

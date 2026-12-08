@@ -14,6 +14,8 @@ there and the API cannot be reached. The cache can be on another machine, read o
 import fnmatch
 import json
 import math
+import os
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,13 +24,17 @@ from typing import Any
 import requests
 import yaml
 
+from ..env_vars import EnvironmentVariable
 from ..host import Host
 
 __all__ = [
+    "GPU_OVERHEAD",
     "HF_URL",
     "ModelFootprint",
     "disk_shortfall",
+    "gpu_overhead_bytes",
     "gpu_shortfall",
+    "kv_cache_advice",
     "model_footprint",
     "rope_override_problem",
 ]
@@ -47,11 +53,18 @@ GIB = 1024**3
 WEIGHT_PATTERNS = ("*.safetensors", "*.bin", "*.pt")
 OTHER_PATTERNS = ("*.json", "*.model", "*.txt", "*.jinja", "*.tiktoken")
 
-#: Memory vLLM's own allocations take on each GPU besides weights and KV cache: activations
-#: and buffers, with --enforce-eager.
-GPU_OVERHEAD_BYTES = int(0.5 * GIB)
+#: An estimate of what vLLM takes on each GPU besides weights and KV cache (CUDA context,
+#: activations, sampler and library buffers), measured for an 8B model with --enforce-eager.
+#: It grows with the model, the batch and CUDA graphs; vLLM measures its own at startup.
+GPU_OVERHEAD_BYTES = int(1 * GIB)
 
-_DTYPE_BYTES = {"float32": 4, "float16": 2, "bfloat16": 2}
+GPU_OVERHEAD = EnvironmentVariable(
+    "VLLM_GPU_OVERHEAD_GIB",
+    purpose="GiB per GPU the model fit check allows for vLLM's own memory besides weights and KV cache",
+    fallback=f"{GPU_OVERHEAD_BYTES / GIB:g}",
+)
+
+_DTYPE_BYTES = {"float32": 4, "float16": 2, "bfloat16": 2, "fp8": 1}
 
 
 @dataclass(frozen=True)
@@ -68,13 +81,18 @@ class ModelFootprint:
     def missing_bytes(self) -> int:
         return max(self.download_bytes - self.cached_bytes, 0)
 
-    def kv_bytes_per_token(self, tensor_parallel: int) -> int:
-        """KV cache per token on each GPU: keys and values for every layer's share of KV heads."""
+    def kv_bytes_per_token(self, tensor_parallel: int, kv_cache_dtype: str | None = None) -> int:
+        """
+        KV cache per token on each GPU: keys and values for every layer's share of KV heads, in
+        vLLM's *kv_cache_dtype* (``auto`` or None: the model's dtype).
+        """
         config = self.config.get("text_config") or self.config
         heads = config["num_attention_heads"]
         kv_heads = config.get("num_key_value_heads") or heads
         head_dim = config.get("head_dim") or config["hidden_size"] // heads
         dtype = str(config.get("torch_dtype") or config.get("dtype") or "bfloat16")
+        if kv_cache_dtype and kv_cache_dtype != "auto":
+            dtype = "fp8" if kv_cache_dtype.startswith("fp8") else kv_cache_dtype
         # A KV head is never split: past one per GPU, they are replicated.
         per_gpu = math.ceil(kv_heads / tensor_parallel)
         return 2 * config["num_hidden_layers"] * per_gpu * head_dim * _DTYPE_BYTES.get(dtype, 2)
@@ -199,34 +217,96 @@ def gpu_shortfall(
     tensor_parallel: int,
     memory_utilization: float,
     max_model_len: int,
+    kv_cache_dtype: str | None = None,
+    overhead_bytes: int = GPU_OVERHEAD_BYTES,
     worker: str = "the server",
 ) -> str | None:
     """
     Why the model cannot run on GPUs of *gpu_bytes* each at *tensor_parallel*, or None if it can:
-    its weights do not fit, or what they leave cannot hold the KV cache of one *max_model_len*
-    request, which vLLM needs before it will start.
+    its weights and *overhead_bytes* do not fit, or what they leave cannot hold the KV cache of
+    one *max_model_len* request in *kv_cache_dtype*, which vLLM needs before it will start.
     """
     usable = gpu_bytes * memory_utilization
     weights = footprint.weight_bytes / tensor_parallel
-    kv_room = usable - weights - GPU_OVERHEAD_BYTES
+    kv_room = usable - weights - overhead_bytes
     shape = (
         f"{footprint.repo} on {worker}: each of its {tensor_parallel} GPU(s) has {_gib(gpu_bytes)}, "
         f"{memory_utilization:.0%} of it usable ({_gib(usable)})"
     )
-    if weights + GPU_OVERHEAD_BYTES > usable:
+    if weights + overhead_bytes > usable:
         return (
             f"{shape}, but would hold {_gib(weights)} of weights ({_gb(footprint.weight_bytes)} split "
             f"{tensor_parallel} ways). The model does not fit: use more GPUs (tensor_parallel), larger "
             "ones, or a smaller model."
         )
-    kv_needed = max_model_len * footprint.kv_bytes_per_token(tensor_parallel)
+    kv_needed = max_model_len * footprint.kv_bytes_per_token(tensor_parallel, kv_cache_dtype)
     if kv_needed > kv_room:
         return (
-            f"{shape}. Its {_gib(weights)} of weights leave {_gib(max(kv_room, 0))} for the KV cache, but one "
+            f"{shape}. Its {_gib(weights)} of weights and about {_gib(overhead_bytes)} for vLLM itself leave "
+            f"{_gib(max(kv_room, 0))} for the KV cache, but one "
             f"{max_model_len:,}-token request needs {_gib(kv_needed)}. Lower max_model_len in vllm_args, use "
             "more GPUs (tensor_parallel), or a smaller model."
         )
     return None
+
+
+def gpu_overhead_bytes() -> int:
+    """The overhead :func:`gpu_shortfall` allows: :data:`GPU_OVERHEAD` if set, else the estimate."""
+    raw = os.getenv(GPU_OVERHEAD.name, "").strip()
+    if not raw:
+        return GPU_OVERHEAD_BYTES
+    try:
+        gib = float(raw)
+    except ValueError:
+        gib = -1.0
+    if not 0 <= gib < 1024:
+        raise ValueError(f"{GPU_OVERHEAD.name} must be a number of GiB, not {raw!r}")
+    return int(gib * GIB)
+
+
+_LOADED = re.compile(r"Model loading took ([\d.]+) GiB")
+_KV_SHORT = re.compile(
+    r"max seq len \((\d+)\), \(([\d.]+) GiB KV cache is needed, which is larger than the available KV cache "
+    r"memory \(([\d.]+) GiB\)"
+)
+_MAX_LEN = re.compile(r"estimated maximum model length is (\d+)")
+
+
+def kv_cache_advice(log: str, *, gpu_bytes: int, memory_utilization: float, overhead_bytes: int) -> str | None:
+    """
+    What to change when vLLM's *log* shows it refused to start because one full-length request's
+    KV cache did not fit, from the memory it measured on GPUs of *gpu_bytes*; None for any other
+    failure. Says what to rerun with when vLLM took more than *overhead_bytes*, the overhead the
+    fit check allowed, so the check catches this before starting vLLM next time.
+    """
+    loaded, short = _LOADED.search(log), _KV_SHORT.search(log)
+    if not (loaded and short):
+        return None
+    weights = float(loaded.group(1)) * GIB
+    max_model_len, needed, available = int(short.group(1)), float(short.group(2)) * GIB, float(short.group(3)) * GIB
+    overhead = gpu_bytes * memory_utilization - weights - available
+    lines = [
+        f"vLLM had {available / GIB:.2f} GiB per GPU for the KV cache, but one {max_model_len:,}-token request "
+        f"needs {needed / GIB:.2f} GiB. Besides {weights / GIB:.2f} GiB of weights, it took {overhead / GIB:.2f} GiB "
+        "for itself."
+    ]
+    if overhead > overhead_bytes:
+        lines.append(
+            f"The model fit check allows {overhead_bytes / GIB:g} GiB for that. Rerun with "
+            f"{GPU_OVERHEAD.name}={math.ceil(overhead / GIB * 10) / 10:g} so it catches this before starting vLLM."
+        )
+    fixes = []
+    utilization = math.ceil((memory_utilization + (needed - available) / gpu_bytes) * 100) / 100
+    if utilization < 1:
+        fixes.append(f"  gpu_memory_utilization: {utilization:g}")
+    if max_len := _MAX_LEN.search(log):
+        fixes.append(f"  max_model_len: {max_len.group(1)}")
+    if fixes:
+        lines.append(
+            "To make it fit, set one of these in the profile, or use more GPUs (tensor_parallel):\n\n"
+            + "\n\n".join(f"vllm_args:\n{fix}" for fix in fixes)
+        )
+    return "\n".join(lines)
 
 
 def _yaml(mapping: dict[str, Any], indent: int = 0) -> list[str]:

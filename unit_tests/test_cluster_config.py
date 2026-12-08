@@ -16,7 +16,7 @@ from production_test_framework.cluster_config import (
     load_cluster_config,
     parse_cluster_config,
 )
-from production_test_framework.switch.switch_status import NVIDIA_SWITCH_TYPE
+from production_test_framework.switch import switch_status
 
 _BASE: dict[str, Any] = {
     "general": {"osImageUrl": "http://192.0.2.1/os.img", "osUsername": "ubuntu", "osPassword": "secret"},
@@ -148,9 +148,8 @@ class TestParse:
 
 
 class TestSwitches:
-    def test_every_switch_status_driver_is_a_switch_type(self):
-        assert NVIDIA_SWITCH_TYPE in {t.value for t in SwitchType}
-        assert {"arista-eos", "cisco-nxos"} <= {t.value for t in SwitchType}
+    def test_switch_types_match_the_switch_status_drivers(self):
+        assert {t.value for t in SwitchType} == switch_status._SWITCH_TYPES
 
     def test_unsupported_type_lists_supported_values(self):
         raw = _raw()

@@ -14,7 +14,9 @@ from production_test_framework.vllm import model_fit
 from production_test_framework.vllm.model_fit import (
     GIB,
     disk_shortfall,
+    gpu_overhead_bytes,
     gpu_shortfall,
+    kv_cache_advice,
     model_footprint,
     rope_override_problem,
 )
@@ -119,6 +121,13 @@ class TestModelFootprint:
         footprint = model_footprint("acme/model", tmp_path)
         assert footprint.kv_bytes_per_token(tensor_parallel) == 2 * 36 * kv_heads_per_gpu * 128 * 2
 
+    @pytest.mark.parametrize(
+        ("kv_cache_dtype", "value_bytes"), [(None, 2), ("auto", 2), ("fp8", 1), ("fp8_e5m2", 1), ("float32", 4)]
+    )
+    def test_kv_bytes_follow_the_kv_cache_dtype(self, hf, tmp_path, kv_cache_dtype, value_bytes):
+        footprint = model_footprint("acme/model", tmp_path)
+        assert footprint.kv_bytes_per_token(1, kv_cache_dtype) == 2 * 36 * 8 * 128 * value_bytes
+
 
 class TestShortfalls:
     @pytest.fixture
@@ -141,6 +150,45 @@ class TestShortfalls:
             footprint, gpu_bytes=16 * GIB, tensor_parallel=2, memory_utilization=0.9, max_model_len=262144
         )
         assert "for the KV cache, but one 262,144-token request needs" in message
+
+    def test_fp8_kv_cache_fits_what_the_model_dtype_does_not(self, footprint):
+        def shortfall(kv_cache_dtype):
+            return gpu_shortfall(
+                footprint,
+                gpu_bytes=16 * GIB,
+                tensor_parallel=2,
+                memory_utilization=0.9,
+                max_model_len=196608,
+                kv_cache_dtype=kv_cache_dtype,
+            )
+
+        assert "for the KV cache" in shortfall(None)
+        assert shortfall("fp8") is None
+
+    def test_overhead_leaves_too_little_for_a_request_that_only_just_fits_beside_the_weights(self, footprint):
+        message = gpu_shortfall(
+            footprint,
+            gpu_bytes=16 * GIB,
+            tensor_parallel=1,
+            memory_utilization=0.9,
+            max_model_len=65536,
+            kv_cache_dtype="fp8",
+        )
+        assert "for the KV cache, but one 65,536-token request needs" in message
+
+    def test_a_larger_overhead_leaves_less_for_the_kv_cache(self, footprint):
+        def shortfall(overhead_bytes):
+            return gpu_shortfall(
+                footprint,
+                gpu_bytes=16 * GIB,
+                tensor_parallel=2,
+                memory_utilization=0.9,
+                max_model_len=120000,
+                overhead_bytes=overhead_bytes,
+            )
+
+        assert shortfall(GIB) is None
+        assert "about 2.0 GiB for vLLM itself" in shortfall(2 * GIB)
 
     def test_room_for_weights_and_one_full_request(self, footprint):
         assert (
@@ -206,3 +254,53 @@ class TestRopeOverride:
     )
     def test_a_profile_that_suits_the_model_passes(self, native, vllm_args):
         assert rope_override_problem(_footprint(max_position_embeddings=native), vllm_args, 65536) is None
+
+
+class TestGpuOverhead:
+    def test_the_estimate_when_unset(self, monkeypatch):
+        monkeypatch.delenv(model_fit.GPU_OVERHEAD.name, raising=False)
+        assert gpu_overhead_bytes() == model_fit.GPU_OVERHEAD_BYTES
+
+    def test_set_in_gib(self, monkeypatch):
+        monkeypatch.setenv(model_fit.GPU_OVERHEAD.name, "1.5")
+        assert gpu_overhead_bytes() == int(1.5 * GIB)
+
+    @pytest.mark.parametrize("value", ["lots", "-1", "nan"])
+    def test_not_a_size(self, monkeypatch, value):
+        monkeypatch.setenv(model_fit.GPU_OVERHEAD.name, value)
+        with pytest.raises(ValueError, match="must be a number of GiB"):
+            gpu_overhead_bytes()
+
+
+#: What vLLM logs when one max_model_len request's KV cache does not fit on a 16311 MiB GPU at 0.9.
+KV_SHORT_LOG = (
+    "INFO [gpu_model_runner.py:4820] Model loading took 8.81 GiB memory and 2.004123 seconds\n"
+    "INFO [gpu_worker.py:436] Available KV cache memory: 4.46 GiB\n"
+    "ValueError: To serve at least one request with the models's max seq len (65536), (4.5 GiB KV cache is "
+    "needed, which is larger than the available KV cache memory (4.46 GiB). Based on the available memory, the "
+    "estimated maximum model length is 64976. Try increasing `gpu_memory_utilization` or decreasing "
+    "`max_model_len` when initializing the engine.\n"
+)
+
+
+class TestKvCacheAdvice:
+    def advice(self, log=KV_SHORT_LOG, overhead_bytes=GIB, memory_utilization=0.9):
+        return kv_cache_advice(
+            log, gpu_bytes=16311 * 1024**2, memory_utilization=memory_utilization, overhead_bytes=overhead_bytes
+        )
+
+    def test_says_what_vllm_measured_and_how_to_make_it_fit(self):
+        message = self.advice()
+        assert message.startswith("vLLM had 4.46 GiB per GPU for the KV cache, but one 65,536-token request needs 4.50")
+        assert "it took 1.07 GiB for itself" in message
+        assert message.endswith("vllm_args:\n  gpu_memory_utilization: 0.91\n\nvllm_args:\n  max_model_len: 64976")
+
+    def test_says_how_to_rerun_when_vllm_took_more_than_the_check_allows(self):
+        assert f"Rerun with {model_fit.GPU_OVERHEAD.name}=1.1 so it catches this" in self.advice()
+        assert "Rerun with" not in self.advice(overhead_bytes=int(1.2 * GIB))
+
+    def test_no_utilization_past_the_whole_gpu(self):
+        assert "gpu_memory_utilization" not in self.advice(memory_utilization=0.995)
+
+    def test_none_for_other_failures(self):
+        assert self.advice(log="torch.OutOfMemoryError: CUDA out of memory") is None
