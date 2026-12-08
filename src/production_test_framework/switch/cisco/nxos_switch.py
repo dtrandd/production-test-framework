@@ -76,6 +76,9 @@ class CiscoNxosSwitch(NetworkSwitch):
         self._url = f"https://{config.host}:{config.port}/ins"
         self._session = requests.Session()
 
+    def close(self) -> None:
+        self._session.close()
+
     @property
     def status(self) -> NetworkSwitchStatus:
         version = self._run_show("show version")

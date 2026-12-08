@@ -3,11 +3,13 @@
 
 """Unit tests for the GPU vendors and the amd-smi helpers."""
 
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-from production_test_framework.gpus import AmdSmiError, amd_smi_json, amd_smi_number, parse_amd_smi_json
+from production_test_framework import gpus
+from production_test_framework.gpus import AmdSmiError, GpuDevice, amd_smi_json, amd_smi_number, parse_amd_smi_json
 from production_test_framework.ssh import CommandResult
 
 TWO_GPUS = '{"gpu_data": [{"gpu": 0}, {"gpu": 1}]}'
@@ -53,3 +55,132 @@ class TestAmdSmiNumber:
     )
     def test_reads_each_form(self, value, number):
         assert amd_smi_number(value) == number
+
+
+NVIDIA_CSV = """\
+0, NVIDIA H100 80GB HBM3, 81559, 00000000:18:00.0
+1, NVIDIA H100 80GB HBM3, 81559, 00000000:2A:00.0
+"""
+
+AMD_STATIC = [
+    {
+        "gpu": 0,
+        "asic": {"market_name": "AMD Instinct MI300X", "vendor_id": "0x1002"},
+        "bus": {"bdf": "0000:05:00.0"},
+        "vram": {"type": "HBM", "size": {"value": 196592, "unit": "MB"}},
+    },
+    {
+        "gpu": 1,
+        "asic": {"market_name": "AMD Instinct MI300X"},
+        "bus": {"bdf": "0000:26:00.0"},
+        "vram": {"size": "196592 MB"},
+    },
+]
+
+ROCM_SMI = """WARNING: something
+{"card0": {"PCI Bus": "0000:05:00.0", "VRAM Total Memory (B)": "206141652992", "Card Series": "AMD Instinct MI210"},
+ "system": {"Driver version": "6.7.0"}}
+"""
+
+LSPCI = (Path(__file__).parent / "fixtures" / "discovery" / "lspci.txt").read_text()
+
+
+class TestNormalizePciAddress:
+    @pytest.mark.parametrize(
+        ("address", "normalized"),
+        [("00000000:18:00.0", "0000:18:00.0"), ("0000:2A:00.0", "0000:2a:00.0"), ("18:00.0", "0000:18:00.0")],
+    )
+    def test_spellings(self, address, normalized):
+        assert gpus.normalize_pci_address(address) == normalized
+
+    def test_not_an_address(self):
+        assert gpus.normalize_pci_address("N/A") is None
+
+
+class TestParseDriverVersions:
+    def test_version_command(self):
+        text = "NVIDIA-SMI version  : 550.54.15\nNVML version        : 550.54\nDRIVER version      : 550.54.15\n"
+        text += "CUDA Version        : 12.4\n"
+        assert gpus.parse_driver_versions(text) == {
+            "nvidia-smi": "550.54.15",
+            "NVML": "550.54",
+            "driver": "550.54.15",
+            "CUDA": "12.4",
+        }
+
+    def test_header(self):
+        text = "| NVIDIA-SMI 550.54.15   Driver Version: 550.54.15   CUDA Version: 12.4 |"
+        assert gpus.parse_driver_versions(text) == {"driver": "550.54.15", "CUDA": "12.4"}
+
+
+class TestVersionParsers:
+    def test_kmd_version(self):
+        text = "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  550.54.15  Release Build"
+        assert gpus.parse_kmd_version(text) == "550.54.15"
+        assert gpus.parse_kmd_version("") is None
+
+    def test_amd_smi_versions(self):
+        text = "AMDSMI Tool: 24.5.1+c5106a9 | AMDSMI Library version: 24.5.2.0 | ROCm version: N/A"
+        assert gpus.parse_amd_smi_versions(text) == {"amd-smi": "24.5.1+c5106a9"}
+
+
+class TestVendorParsers:
+    def test_nvidia_csv(self):
+        assert gpus.parse_nvidia_smi_csv(NVIDIA_CSV + "No devices were found\n") == [
+            GpuDevice("nvidia", "NVIDIA H100 80GB HBM3", "0000:18:00.0", 81559, 0),
+            GpuDevice("nvidia", "NVIDIA H100 80GB HBM3", "0000:2a:00.0", 81559, 1),
+        ]
+
+    def test_nvidia_csv_without_bus_id_and_with_units(self):
+        assert gpus.parse_nvidia_smi_csv("0, NVIDIA A100-SXM4-40GB, 40960 MiB") == [
+            GpuDevice("nvidia", "NVIDIA A100-SXM4-40GB", None, 40960, 0)
+        ]
+
+    def test_amd_smi_both_size_spellings(self):
+        assert gpus.parse_amd_smi_gpus(AMD_STATIC) == [
+            GpuDevice("amd", "AMD Instinct MI300X", "0000:05:00.0", 196592, 0),
+            GpuDevice("amd", "AMD Instinct MI300X", "0000:26:00.0", 196592, 1),
+        ]
+
+    def test_amd_smi_unreadable_sections(self):
+        entries = [{"gpu": 0, "asic": "N/A", "bus": {"bdf": "0000:05:00.0"}, "vram": "N/A"}, "N/A"]
+        assert gpus.parse_amd_smi_gpus(entries) == [GpuDevice("amd", "AMD GPU", "0000:05:00.0", None, 0)]
+
+    def test_rocm_smi(self):
+        assert gpus.parse_rocm_smi_gpus(ROCM_SMI) == [GpuDevice("amd", "AMD Instinct MI210", "0000:05:00.0", 196592, 0)]
+
+    @pytest.mark.parametrize("text", ["", "rocm-smi: command not found", "{not json"])
+    def test_rocm_smi_nothing(self, text):
+        assert gpus.parse_rocm_smi_gpus(text) == []
+
+    def test_lspci_keeps_only_gpus(self):
+        assert gpus.parse_lspci_gpus(LSPCI) == [
+            GpuDevice("amd", "Instinct MI300X", "0000:05:00.0"),
+            GpuDevice("nvidia", "H100 SXM5 80GB", "0000:18:00.0"),
+            GpuDevice("nvidia", "H100 SXM5 80GB", "0000:2a:00.0"),
+        ]
+
+
+class TestMergeGpuDevices:
+    def test_tool_output_replaces_baseline(self):
+        merged = gpus.merge_gpu_devices(gpus.parse_lspci_gpus(LSPCI), gpus.parse_nvidia_smi_csv(NVIDIA_CSV))
+        assert [(d.vendor, d.model, d.vram_mib, d.index) for d in merged] == [
+            ("amd", "Instinct MI300X", None, 0),
+            ("nvidia", "NVIDIA H100 80GB HBM3", 81559, 0),
+            ("nvidia", "NVIDIA H100 80GB HBM3", 81559, 1),
+        ]
+
+    def test_mixed_host_and_a_gpu_the_tool_missed(self):
+        baseline = gpus.parse_lspci_gpus(LSPCI)
+        nvidia = gpus.parse_nvidia_smi_csv(NVIDIA_CSV.splitlines()[0])
+        amd = gpus.parse_amd_smi_gpus(AMD_STATIC[:1])
+        merged = gpus.merge_gpu_devices(baseline, nvidia, amd)
+        assert [(d.vendor, d.pci_bus_id, d.vram_mib, d.index) for d in merged] == [
+            ("amd", "0000:05:00.0", 196592, 0),
+            ("nvidia", "0000:18:00.0", 81559, 0),
+            ("nvidia", "0000:2a:00.0", None, 1),
+        ]
+
+    def test_without_bus_ids(self):
+        merged = gpus.merge_gpu_devices([], [GpuDevice("nvidia", "x", vram_mib=1)])
+        assert merged == [GpuDevice("nvidia", "x", None, 1, 0)]

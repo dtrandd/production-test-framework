@@ -24,6 +24,10 @@ if [ -S /var/run/docker.sock ]; then
 	sudo usermod -aG docker-host appuser
 fi
 
+if [ "$#" -gt 0 ]; then
+	exec uv run --no-sync production-test "$@"
+fi
+
 # copy tests to the framework tests directory
 cp -r /app/tests/* /app/framework/tests/
 

@@ -1,13 +1,17 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
 # Copyright (c) 2026 Delos Data, Inc.
 """
-GPU vendors, and reading AMD GPUs through ``amd-smi --json`` on this machine or another one.
+GPU vendors, reading AMD GPUs through ``amd-smi --json`` on this machine or another one, and
+parsers for what ``nvidia-smi``, ``amd-smi``, ``rocm-smi`` and ``lspci`` print about GPUs.
 """
 
+import csv
+import io
 import json
 import re
 import shlex
-from dataclasses import dataclass
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
 from typing import Any
 
 from .host import Host
@@ -17,10 +21,20 @@ __all__ = [
     "GPU_VENDORS",
     "NVIDIA",
     "AmdSmiError",
+    "GpuDevice",
     "GpuVendor",
     "amd_smi_json",
     "amd_smi_number",
+    "merge_gpu_devices",
+    "normalize_pci_address",
+    "parse_amd_smi_gpus",
+    "parse_amd_smi_versions",
     "parse_amd_smi_json",
+    "parse_driver_versions",
+    "parse_kmd_version",
+    "parse_lspci_gpus",
+    "parse_nvidia_smi_csv",
+    "parse_rocm_smi_gpus",
 ]
 
 
@@ -83,3 +97,201 @@ def amd_smi_number(value: Any) -> float | None:
         return float(value)
     match = re.match(r"\s*([\d.]+)", str(value or ""))
     return float(match.group(1)) if match else None
+
+
+@dataclass(frozen=True)
+class GpuDevice:
+    """One GPU as a tool reported it. *vendor* is ``nvidia`` or ``amd``; unknown fields are None."""
+
+    vendor: str
+    model: str
+    pci_bus_id: str | None = None
+    vram_mib: int | None = None
+    index: int | None = None
+
+
+_PCI_ADDRESS = re.compile(r"^(?:([0-9a-fA-F]{1,8}):)?([0-9a-fA-F]{2}):([0-9a-fA-F]{2})\.([0-7])$")
+
+
+def normalize_pci_address(address: str) -> str | None:
+    """``0000:18:00.0`` for any spelling of a PCI address (nvidia-smi pads the domain to 8 digits)."""
+    match = _PCI_ADDRESS.match(address.strip())
+    if not match:
+        return None
+    domain, bus, device, function = match.groups()
+    return f"{int(domain or '0', 16):04x}:{bus.lower()}:{device.lower()}.{function}"
+
+
+def parse_driver_versions(version_text: str) -> dict[str, str]:
+    """
+    Pull the version fields out of ``nvidia-smi --version`` or a plain ``nvidia-smi`` header.
+    """
+    raw: dict[str, str] = {}
+    for key, pattern in (
+        ("nvidia-smi", r"NVIDIA-SMI version\s*:\s*(\S+)"),
+        ("NVML", r"NVML version\s*:\s*(\S+)"),
+        ("KMD", r"KMD version\s*:\s*(\S+)"),
+        ("cuda_umd", r"CUDA UMD version\s*:\s*(\S+)"),
+        ("driver_field", r"DRIVER version\s*:\s*(\S+)"),
+        ("cuda_field", r"^\s*CUDA version\s*:\s*(\S+)"),
+        ("driver_header", r"Driver Version:\s*(\S+)"),
+        ("cuda_header", r"CUDA Version:\s*(\S+)"),
+    ):
+        if match := re.search(pattern, version_text, re.IGNORECASE | re.MULTILINE):
+            value = match.group(1)
+
+            if not value.lower().startswith("deprecated"):
+                raw[key] = value
+
+    found = {key: raw[key] for key in ("nvidia-smi", "NVML", "KMD") if key in raw}
+
+    if driver := raw.get("driver_field") or raw.get("driver_header") or raw.get("KMD"):
+        found["driver"] = driver
+    if cuda := raw.get("cuda_umd") or raw.get("cuda_field") or raw.get("cuda_header"):
+        found["CUDA"] = cuda
+    return found
+
+
+def parse_kmd_version(text: str) -> str | None:
+    """The NVIDIA kernel module's version in ``/proc/driver/nvidia/version``."""
+    match = re.search(r"NVRM version:.*?(\d+\.\d+(?:\.\d+)?)", text)
+    return match.group(1) if match else None
+
+
+def parse_amd_smi_versions(text: str) -> dict[str, str]:
+    """The ``amd-smi`` and ``ROCm`` versions in ``amd-smi version``, leaving out those it prints as N/A."""
+    found = {}
+    for name, pattern in (("amd-smi", r"AMDSMI Tool:\s*([^\s|]+)"), ("ROCm", r"ROCm version:\s*([^\s|]+)")):
+        if (match := re.search(pattern, text)) and match.group(1) != "N/A":
+            found[name] = match.group(1)
+    return found
+
+
+def _int_or_none(value: Any) -> int | None:
+    number = amd_smi_number(value)
+    return int(number) if number is not None else None
+
+
+def parse_nvidia_smi_csv(text: str) -> list[GpuDevice]:
+    """
+    ``nvidia-smi --query-gpu=index,name,memory.total[,pci.bus_id] --format=csv,noheader[,nounits]``,
+    one device per line; lines that are not CSV rows (errors, blank) are skipped.
+    """
+    devices = []
+    for row in csv.reader(io.StringIO(text)):
+        fields = [field.strip() for field in row]
+        if len(fields) < 3 or not fields[0].isdigit():
+            continue
+        bus_id = normalize_pci_address(fields[3]) if len(fields) > 3 else None
+        devices.append(GpuDevice("nvidia", fields[1], bus_id, _int_or_none(fields[2]), int(fields[0])))
+    return devices
+
+
+def _vram_mib(value: Any) -> int | None:
+    """amd-smi's VRAM size in MiB, or None when it is given in another unit."""
+    if isinstance(value, dict) and str(value.get("unit", "MB")).upper() not in ("MB", "MIB"):
+        return None
+    return _int_or_none(value)
+
+
+def _mapping(value: Any) -> dict[str, Any]:
+    # amd-smi prints "N/A" in place of a section it cannot read.
+    return value if isinstance(value, dict) else {}
+
+
+def parse_amd_smi_gpus(entries: Iterable[dict[str, Any]]) -> list[GpuDevice]:
+    """The devices in ``amd-smi static --asic --vram --bus --json``, as :func:`parse_amd_smi_json` returns it."""
+    devices = []
+    for position, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            continue
+        asic, bus, vram = (_mapping(entry.get(key)) for key in ("asic", "bus", "vram"))
+        index = entry.get("gpu")
+        devices.append(
+            GpuDevice(
+                "amd",
+                str(asic.get("market_name") or "AMD GPU"),
+                normalize_pci_address(str(bus.get("bdf") or "")),
+                _vram_mib(vram.get("size")),
+                index if isinstance(index, int) else position,
+            )
+        )
+    return devices
+
+
+def parse_rocm_smi_gpus(text: str) -> list[GpuDevice]:
+    """``rocm-smi --showproductname --showmeminfo vram --showbus --json``, for releases without amd-smi."""
+    start = text.find("{")
+    if start < 0:
+        return []
+    try:
+        data = json.loads(text[start:])
+    except json.JSONDecodeError:
+        return []
+    devices = []
+    for card, fields in data.items():
+        if not (isinstance(fields, dict) and (match := re.fullmatch(r"card(\d+)", card))):
+            continue
+        vram_bytes = _int_or_none(fields.get("VRAM Total Memory (B)"))
+        devices.append(
+            GpuDevice(
+                "amd",
+                str(fields.get("Card Series") or fields.get("Card SKU") or "AMD GPU"),
+                normalize_pci_address(str(fields.get("PCI Bus") or "")),
+                vram_bytes // (1024 * 1024) if vram_bytes is not None else None,
+                int(match.group(1)),
+            )
+        )
+    return devices
+
+
+_GPU_PCI_CLASSES = {"0300", "0302", "0380", "1200"}
+_GPU_PCI_VENDORS = {"10de": "nvidia", "1002": "amd"}
+_LSPCI_LINE = re.compile(
+    r"^(?P<address>\S+)\s+.*?\[(?P<cls>[0-9a-f]{4})\]:\s+(?P<name>.*?)\s+\[(?P<vendor>[0-9a-f]{4}):[0-9a-f]{4}\]",
+    re.IGNORECASE,
+)
+_PCI_VENDOR_NAME = re.compile(r"^(NVIDIA Corporation|Advanced Micro Devices, Inc\. \[AMD/ATI\])\s+")
+
+
+def parse_lspci_gpus(text: str) -> list[GpuDevice]:
+    """NVIDIA and AMD display, 3D and accelerator devices in ``lspci -Dnn``, found with or without a driver."""
+    devices = []
+    for line in text.splitlines():
+        match = _LSPCI_LINE.match(line.strip())
+        if not match or match["cls"] not in _GPU_PCI_CLASSES:
+            continue
+        vendor = _GPU_PCI_VENDORS.get(match["vendor"].lower())
+        if vendor:
+            model = _PCI_VENDOR_NAME.sub("", match["name"])
+            if marketing := re.search(r"\[([^\]]+)\]$", model):
+                model = marketing.group(1)
+            devices.append(GpuDevice(vendor, model, normalize_pci_address(match["address"])))
+    return devices
+
+
+def merge_gpu_devices(baseline: Iterable[GpuDevice], *reported: Iterable[GpuDevice]) -> list[GpuDevice]:
+    """
+    The GPUs a vendor tool *reported*, plus any *baseline* (``lspci``) device no tool reported,
+    matched by PCI address; each vendor's devices keep the tool's order and are indexed from 0.
+    """
+    by_address: dict[str, GpuDevice] = {}
+    unplaced: list[GpuDevice] = []
+    for device in baseline:
+        if device.pci_bus_id:
+            by_address[device.pci_bus_id] = device
+    for devices in reported:
+        for device in devices:
+            if device.pci_bus_id:
+                by_address[device.pci_bus_id] = device
+            else:
+                unplaced.append(device)
+    merged = sorted(by_address.values(), key=lambda d: (d.vendor, d.index is None, d.index or 0, d.pci_bus_id))
+    merged += unplaced
+    counters: dict[str, int] = {}
+    result = []
+    for device in merged:
+        index = device.index if device.index is not None else counters.get(device.vendor, 0)
+        counters[device.vendor] = max(counters.get(device.vendor, 0), index + 1)
+        result.append(replace(device, index=index))
+    return result

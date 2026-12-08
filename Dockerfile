@@ -16,7 +16,7 @@ RUN addgroup -g $USER_GID $USERNAME \
     && adduser -S -u $USER_UID -G $USERNAME $USERNAME \
     && echo "$USERNAME ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/$USERNAME \
     && chmod 0440 /etc/sudoers.d/$USERNAME \
-    && mkdir -p $HOME && chown -R $USERNAME:$USERNAME $HOME \
+    && mkdir -p $HOME/.ssh && chmod 700 $HOME/.ssh && chown -R $USERNAME:$USERNAME $HOME \
     && mkdir -p /app/framework && chown -R $USERNAME:$USERNAME /app
 
 # Add the non-root user to the docker group
@@ -24,21 +24,24 @@ RUN usermod -aG docker $USERNAME
 
 WORKDIR /app
 
-# Installkubectl
-RUN curl -LO https://dl.k8s.io/release/v1.28.0/bin/linux/amd64/kubectl && \
+# Set by buildx for each target platform (amd64 or arm64)
+ARG TARGETARCH=amd64
+
+# Install kubectl
+RUN curl -LO https://dl.k8s.io/release/v1.28.0/bin/linux/${TARGETARCH}/kubectl && \
     install -m 755 kubectl /usr/local/bin/kubectl && \
     rm kubectl
 
 # Install k3d
-RUN curl -Lo /usr/local/bin/k3d https://github.com/k3d-io/k3d/releases/download/v5.8.3/k3d-linux-amd64 && \
+RUN curl -Lo /usr/local/bin/k3d https://github.com/k3d-io/k3d/releases/download/v5.8.3/k3d-linux-${TARGETARCH} && \
     chmod +x /usr/local/bin/k3d
 
 # Install helm (v4.1.0)
-RUN curl -Lo /tmp/helm-v4.1.0-linux-amd64.tar.gz https://get.helm.sh/helm-v4.1.0-linux-amd64.tar.gz && \
-    tar -xzf /tmp/helm-v4.1.0-linux-amd64.tar.gz -C /tmp && \
-    mv /tmp/linux-amd64/helm /usr/local/bin/helm && \
+RUN curl -Lo /tmp/helm.tar.gz https://get.helm.sh/helm-v4.1.0-linux-${TARGETARCH}.tar.gz && \
+    tar -xzf /tmp/helm.tar.gz -C /tmp && \
+    mv /tmp/linux-${TARGETARCH}/helm /usr/local/bin/helm && \
     chmod +x /usr/local/bin/helm && \
-    rm -rf /tmp/helm-v4.1.0-linux-amd64.tar.gz /tmp/linux-amd64
+    rm -rf /tmp/helm.tar.gz /tmp/linux-${TARGETARCH}
 
 # Switch to the non-root user
 USER $USERNAME
@@ -68,7 +71,7 @@ ARG SETUPTOOLS_SCM_PRETEND_VERSION=
 ENV SETUPTOOLS_SCM_PRETEND_VERSION=${SETUPTOOLS_SCM_PRETEND_VERSION}
 
 # Install all of the required python dependencies
-RUN uv venv --clear && uv sync --all-packages && uv cache clean
+RUN uv venv --clear && uv sync --all-packages --compile-bytecode && uv cache clean
 
 # create a .env file in the framework directory
 RUN <<EOF
@@ -82,7 +85,8 @@ EOF
 # Create the results, tests, and charts directories
 RUN mkdir -p /app/results /app/framework/tests /app/framework/charts
 
-CMD ["/app/framework/scripts/docker-entrypoint.sh"]
+# With arguments, the container runs `production-test <arguments>`; without, an interactive shell.
+ENTRYPOINT ["/app/framework/scripts/docker-entrypoint.sh"]
 
 ARG GIT_HASH=unknown
 LABEL org.opencontainers.image.revision="${GIT_HASH}"

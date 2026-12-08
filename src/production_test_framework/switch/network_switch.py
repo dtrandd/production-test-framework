@@ -22,6 +22,9 @@ class NetworkSwitch(ABC):
     def __init__(self, config: NetworkSwitchConfig) -> None:
         self._config = config
 
+    def close(self) -> None:  # noqa: B027 - optional: only drivers that hold a session override it
+        """Release the client's connections."""
+
     @property
     @abstractmethod
     def status(self) -> NetworkSwitchStatus:
