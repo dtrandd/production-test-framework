@@ -23,7 +23,7 @@ from urllib.parse import urlparse
 import requests
 
 from ..docker import docker_argv, force_remove_container, label_args, unique_container_name
-from ..gpus import AMD, GPU_VENDORS, NVIDIA, AmdSmiError, GpuVendor, amd_smi_json, amd_smi_number
+from ..gpus import AMD, GPU_VENDORS, NVIDIA, AmdSmiError, GpuVendor, amd_smi_json, smi_number
 from ..helper import poll_until
 from ..host import Host
 from ..workload.inferencex_workload import benchmark_option_argv
@@ -222,7 +222,7 @@ def _amd_gpus(host: Host) -> list[Gpu]:
     except AmdSmiError as exc:
         raise VllmError(str(exc)) from exc
     for entry in entries:
-        mib = amd_smi_number((entry.get("vram") or {}).get("size"))
+        mib = smi_number((entry.get("vram") or {}).get("size"))
         if isinstance(entry.get("gpu"), int) and mib:
             name = (entry.get("asic") or {}).get("market_name") or "AMD GPU"
             gpus.append(Gpu(entry["gpu"], str(name), int(mib) * 1024**2))

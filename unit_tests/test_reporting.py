@@ -4,11 +4,17 @@
 """Unit tests for the run report: grouping, failures, the header and the logo."""
 
 import logging
+from importlib import resources
 
 import pytest
 
 from production_test_framework.reporting.assets import Logo, load_logo
-from production_test_framework.reporting.charts import MIN_BARS, latency_percentile_figure
+from production_test_framework.reporting.charts import (
+    FILTERABLE_LINES,
+    MIN_BARS,
+    latency_percentile_figure,
+    styled_timeline_figure,
+)
 from production_test_framework.reporting.environment import (
     amd_rows,
     benchmark_option_rows,
@@ -61,6 +67,36 @@ def report(tmp_path):
 def rendered(reporter):
     reporter.flush()
     return reporter.path.read_text(encoding="utf-8")
+
+
+_POINTS = [(0.0, 10.0), (60.0, 20.0)]
+
+
+class TestTimelineLegendFilter:
+    def test_each_entry_is_a_checkbox_for_its_line_class(self):
+        figure = styled_timeline_figure(
+            [("Busy", "%", [("GPU 0", _POINTS, "cp1"), ("GPU 1", _POINTS, "cd1")], 100.0)],
+            [("cp1", "each prefill GPU"), ("cd1", "each decode GPU")],
+        )
+        assert figure.startswith("<div class='timeline'>")
+        assert "<input type='checkbox' value='cp1'>" in figure and "<input type='checkbox' value='cd1'>" in figure
+        assert "Tick entries to show only those lines." in figure
+
+    def test_an_unknown_class_or_a_single_entry_is_not_filterable(self):
+        panel = [("Busy", "%", [("GPU 0", _POINTS, "custom")], 100.0)]
+        assert "checkbox" not in styled_timeline_figure(panel, [("custom", "each GPU"), ("cs4", "mean")])
+        assert "checkbox" not in styled_timeline_figure(panel, [("cs1", "each GPU")])
+
+    def test_a_percent_panel_has_a_gridline_every_ten_percent(self):
+        busy = styled_timeline_figure([("Busy", "%", [("GPU 0", _POINTS, "cs1")], 100.0)], [("cs1", "each GPU")])
+        power = styled_timeline_figure([("Power", "W", [("GPU 0", _POINTS, "cs1")], 300.0)], [("cs1", "each GPU")])
+        assert busy.count("class='cg'") == 10 and ">50</text>" in busy
+        assert "class='cg'" not in power
+
+    def test_the_stylesheet_hides_each_filterable_class(self):
+        css = resources.files("production_test_framework.reporting").joinpath("report.css").read_text()
+        for css_class in FILTERABLE_LINES:
+            assert f"input[value={css_class}]:not(:checked)) .charts .{css_class}{{display:none}}" in css
 
 
 class TestSummaryLine:

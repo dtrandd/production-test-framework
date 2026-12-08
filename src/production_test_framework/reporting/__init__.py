@@ -21,7 +21,8 @@ The submodules are layered so a caller only imports what it needs:
 * :mod:`~.workload` -- the configuration and result tables for a finished workload.
 * :mod:`~.agentx` -- the configuration, result tables and plots of an AgentX run.
 * :mod:`~.mlperf` -- the configuration and result tables of an MLPerf run.
-* :mod:`~.power` -- the power measured during a run.
+* :mod:`~.power` -- the power, GPU activity and vLLM KV cache use sampled during a run.
+* :mod:`~.kv_cache` -- each vLLM worker's KV cache usage and transfers during a run.
 * :mod:`~.assets` -- the header logo, embedded into the report file itself.
 """
 
@@ -56,8 +57,9 @@ from .formatting import (
     render_table_html,
     render_table_markdown,
 )
+from .kv_cache import kv_cache_usage_rows, kv_transfer_rows, report_kv_cache
 from .mlperf import report_mlperf_configuration, report_mlperf_result
-from .power import power_summary_rows, report_power
+from .power import gpu_activity_figure, kv_cache_figure, power_summary_rows, report_power
 from .report import DEFAULT_TITLE, Reporter
 from .report_plugin import ReportPlugin
 from .workload import report_workload_result, traffic_shape, workload_label
@@ -83,7 +85,11 @@ __all__ = [
     "format_number",
     "format_value",
     "git_rows",
+    "gpu_activity_figure",
     "gpu_rows",
+    "kv_cache_figure",
+    "kv_cache_usage_rows",
+    "kv_transfer_rows",
     "load_logo",
     "power_summary_rows",
     "profile_host",
@@ -93,6 +99,7 @@ __all__ = [
     "render_table_markdown",
     "report_agentx_configuration",
     "report_agentx_result",
+    "report_kv_cache",
     "report_mlperf_configuration",
     "report_mlperf_result",
     "report_power",

@@ -35,6 +35,7 @@ __all__ = [
     "parse_lspci_gpus",
     "parse_nvidia_smi_csv",
     "parse_rocm_smi_gpus",
+    "smi_number",
 ]
 
 
@@ -89,14 +90,22 @@ def amd_smi_json(host: Host | None, *args: str, timeout: int = 30) -> list[dict[
         raise AmdSmiError(shlex.join(command), str(exc)) from exc
 
 
-def amd_smi_number(value: Any) -> float | None:
-    """A number as amd-smi prints one: ``{"value": 300, "unit": "W"}``, ``"300 W"``, ``300``; None for N/A."""
+def smi_number(value: Any) -> float | None:
+    """
+    A number as a tool such as nvidia-smi, amd-smi or nccl-tests prints one: ``{"value": 300, "unit":
+    "W"}``, ``"300 W"``, ``"45.67"``, ``"1.5e+03"``, ``300``; None for ``[N/A]``, ``N/A`` or anything
+    else that is not a number.
+    """
     if isinstance(value, dict):
         value = value.get("value")
     if isinstance(value, int | float):
         return float(value)
-    match = re.match(r"\s*([\d.]+)", str(value or ""))
+    match = re.match(r"\s*(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)", str(value or ""))
     return float(match.group(1)) if match else None
+
+
+#: The name :func:`smi_number` had when only amd-smi output used it.
+amd_smi_number = smi_number
 
 
 @dataclass(frozen=True)
@@ -168,7 +177,7 @@ def parse_amd_smi_versions(text: str) -> dict[str, str]:
 
 
 def _int_or_none(value: Any) -> int | None:
-    number = amd_smi_number(value)
+    number = smi_number(value)
     return int(number) if number is not None else None
 
 

@@ -81,6 +81,7 @@ Importable API under `production_test_framework`:
 | `env_vars` | `EnvironmentVariable`, `used_by`, `load_declarations`, `EnvironmentCheck`, `MissingEnvironmentVariables`, `is_set`, `missing_required`, `render_report`, `env_tag_variables` — declare the environment variables a component reads, in Python or a YAML file, then report and enforce the ones that apply, without printing values |
 | `ssh` | `SSHExecutor`, `CommandResult`, `check_ssh_password_login`, `wait_for_ssh_password_login` |
 | `helper` | `run_command`, `run_cancellable_command`, `ping` / `wait_for_ping`, `check_tcp_connectivity`, `query_mimir` |
+| `link` | `link_problem`, `measure_link`, `LinkLimits`, `LinkQuality`, `LINK_VARIABLES` — packet loss, round trip and ssh time from this machine to a remote host, against limits set by `LINK_MAX_LOSS_PCT`, `LINK_MAX_RTT_MS` and `LINK_MAX_SSH_SECONDS` |
 | `k8s` | `KubernetesClient`, `KubectlPortForwarder`, `LocalKubectlPortForwarder`, `Node`, `Pod` |
 | `vllm` | `VllmClient`, `VllmConfig`, `InferenceResult` |
 | `switch` | `NetworkSwitch` (ABC), `create_switch`, `SwitchType`, `NvidiaCumulusSwitch` (NVUE driver), `SwitchAPIError` |

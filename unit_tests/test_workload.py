@@ -4,6 +4,7 @@
 """Unit tests for workload base and concrete workload classes."""
 
 import json
+import math
 import shlex
 import subprocess
 import threading
@@ -765,6 +766,12 @@ class TestNcclOutputParsing:
         result = parse_nccl_output(output)
         assert result.out_of_bounds_errors == 2
         assert result.passed is False
+
+    def test_nan_bandwidth_stays_nan_and_a_malformed_cell_is_rejected(self):
+        output = NCCL_ALL_REDUCE_OUTPUT.replace("217.45  380.54", "  -nan    -nan").replace("1234.50", "12.3.45")
+        sample = parse_nccl_output(output).samples[2]
+        assert math.isnan(sample.algbw_gbps) and math.isnan(sample.busbw_gbps)
+        assert sample.time_us is None
 
     def test_empty_output_has_no_samples_and_does_not_pass(self):
         result = parse_nccl_output("")
