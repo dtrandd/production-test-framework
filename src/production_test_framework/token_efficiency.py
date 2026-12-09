@@ -10,9 +10,8 @@ answer's own time is known, from its question being issued to its answer, a grou
 median and 90th percentile of its correct answers' times.
 
 Intelligence per watt (IPW) and per joule (IPJ) follow Saad-Falcon et al., "Intelligence per
-Watt" (arXiv:2511.07885): accuracy over the mean power drawn, and accuracy over the mean energy
-per answer. The paper measures one query at a time; a batched run's mean power is the whole
-run's, shared by every group, while its energy per answer is each group's share over its answers.
+Watt" (arXiv:2511.07885): accuracy over the run's mean power, shared by every group, and
+accuracy over the energy per answer, each group's share over its answers.
 """
 
 import itertools
@@ -113,7 +112,7 @@ class TokenEfficiency:
 
     @property
     def gpu_ipw(self) -> float | None:
-        """Accuracy per watt of mean GPU power, the paper's accelerator-only intelligence per watt."""
+        """Accuracy per watt of the run's mean GPU power."""
         return _per(self.accuracy, self.gpu_watts)
 
     @property

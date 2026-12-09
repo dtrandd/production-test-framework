@@ -46,11 +46,9 @@ CAPTION = (
 )
 
 IPW_CAPTION = (
-    "Intelligence per watt is accuracy divided by the mean power drawn, and intelligence per joule "
-    'accuracy divided by the mean energy per answer, as in Saad-Falcon et al., "Intelligence per Watt" '
-    "(arXiv:2511.07885), whose IPW counts GPU power only. The paper measures one query at a time; this "
-    "run is batched, so its mean power is the whole run's, shared by every dataset, and its values are "
-    "not comparable with the paper's single-query ones."
+    "Intelligence per watt is accuracy divided by the run's mean power, and intelligence per joule "
+    'accuracy divided by the energy per answer (Saad-Falcon et al., "Intelligence per Watt", '
+    "arXiv:2511.07885). The run's mean power is shared by every dataset."
 )
 
 
