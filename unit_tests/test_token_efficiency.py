@@ -5,7 +5,7 @@ import json
 import pytest
 
 from production_test_framework.agentx.power import GpuReading, GpuSample, PowerSummary
-from production_test_framework.reporting.token_efficiency import run_efficiency, token_efficiency_rows
+from production_test_framework.reporting.token_efficiency import MEASURES, run_efficiency, token_efficiency_rows
 from production_test_framework.token_efficiency import (
     ALL_GROUPS,
     Answer,
@@ -129,7 +129,40 @@ class TestRunEfficiency:
         assert (total.seconds, total.gpu_joules, total.server_joules) == (None, None, None)
         assert total.tokens_per_correct == 500 / 3
 
-    def test_rows(self):
+    def test_rows_are_measures_with_a_column_per_group(self):
         rows = token_efficiency_rows(run_efficiency(ANSWERS, None))
-        assert rows[-1][:7] == ["all", "4", "3", "75.0", "125", "167", "60.0"]
-        assert rows[-1][7:] == ["-", "-", "-", "-", "-"]
+        assert [row[0] for row in rows] == [measure[0] for measure in MEASURES]
+        by_name = {row[0]: row[1:] for row in rows}
+        assert by_name["answers"] == ["", "2", "2", "4"]
+        assert by_name["accuracy"] == ["%", "50.0", "100.0", "75.0"]
+        assert by_name["output tokens / correct answer"] == ["tokens", "400", "50", "167"]
+        assert by_name["GPU energy / correct answer"] == ["Wh", "-", "-", "-"]
+
+    def test_intelligence_per_watt_rows_are_scaled(self):
+        power = PowerSummary(timeline=[_sample(0.0, 200.0), _sample(100.0, 200.0)], server_avg_w=500.0)
+        by_name = {row[0]: row[2:] for row in token_efficiency_rows(run_efficiency(ANSWERS, power))}
+        assert by_name["GPU power, mean of the run"][-1] == "200"
+        assert by_name["intelligence per watt, GPU (IPW)"][-1] == "3.75"
+        assert by_name["intelligence per joule, GPU (IPJ)"][-1] == "15.00"
+        assert by_name["intelligence per watt, server"][-1] == "1.50"
+
+
+class TestIntelligencePerWatt:
+    def test_ipw_divides_accuracy_by_the_run_mean_power(self):
+        aime, gpqa, total = token_efficiency(ANSWERS, seconds=100.0, gpu_joules=20000.0, server_joules=50000.0)
+        assert (total.gpu_watts, total.server_watts) == (200.0, 500.0)
+        assert (aime.gpu_watts, gpqa.gpu_watts) == (200.0, 200.0)
+        assert total.gpu_ipw == 0.75 / 200
+        assert aime.gpu_ipw == 0.5 / 200
+        assert total.server_ipw == 0.75 / 500
+
+    def test_ipj_divides_accuracy_by_the_energy_per_answer(self):
+        aime, gpqa, total = token_efficiency(ANSWERS, seconds=100.0, gpu_joules=20000.0, server_joules=50000.0)
+        assert total.gpu_ipj == 0.75 / 5000
+        assert aime.gpu_ipj == 0.5 / 8000
+        assert gpqa.gpu_ipj == 1.0 / 2000
+        assert total.server_ipj == 0.75 / 12500
+
+    def test_without_power_there_is_none(self):
+        [total] = token_efficiency([Answer(0, "gpqa", True, 10)], seconds=10.0)
+        assert (total.gpu_ipw, total.gpu_ipj, total.server_ipw, total.server_ipj) == (None, None, None, None)

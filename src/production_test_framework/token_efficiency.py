@@ -8,6 +8,11 @@ are combined with the run's duration and the energy a power sampler measured. An
 so a group's share of the run's time and energy is its share of the tokens generated. Where each
 answer's own time is known, from its question being issued to its answer, a group also has the
 median and 90th percentile of its correct answers' times.
+
+Intelligence per watt (IPW) and per joule (IPJ) follow Saad-Falcon et al., "Intelligence per
+Watt" (arXiv:2511.07885): accuracy over the mean power drawn, and accuracy over the mean energy
+per answer. The paper measures one query at a time; a batched run's mean power is the whole
+run's, shared by every group, while its energy per answer is each group's share over its answers.
 """
 
 import itertools
@@ -61,6 +66,8 @@ class TokenEfficiency:
     gpu_joules: float | None = None
     server_joules: float | None = None
     correct_answer_seconds: tuple[float, ...] = ()
+    gpu_watts: float | None = None
+    server_watts: float | None = None
 
     @property
     def accuracy(self) -> float | None:
@@ -105,11 +112,33 @@ class TokenEfficiency:
         return statistics.quantiles(times, n=10, method="inclusive")[-1]
 
     @property
+    def gpu_ipw(self) -> float | None:
+        """Accuracy per watt of mean GPU power, the paper's accelerator-only intelligence per watt."""
+        return _per(self.accuracy, self.gpu_watts)
+
+    @property
+    def gpu_ipj(self) -> float | None:
+        """Accuracy per joule of GPU energy per answer."""
+        return _per(self.accuracy, self.gpu_joules / self.answers if self.gpu_joules and self.answers else None)
+
+    @property
+    def server_ipw(self) -> float | None:
+        return _per(self.accuracy, self.server_watts)
+
+    @property
+    def server_ipj(self) -> float | None:
+        return _per(self.accuracy, self.server_joules / self.answers if self.server_joules and self.answers else None)
+
+    @property
     def correct_per_gpu_wh(self) -> float | None:
         return self.correct / (self.gpu_joules / JOULES_PER_WH) if self.gpu_joules else None
 
     def _per_correct(self, total: float | None, scale: float = 1.0) -> float | None:
         return total / scale / self.correct if total is not None and self.correct else None
+
+
+def _per(value: float | None, divisor: float | None) -> float | None:
+    return value / divisor if value is not None and divisor else None
 
 
 def gpu_energy_joules(timeline: Sequence[GpuSample]) -> float | None:
@@ -132,6 +161,8 @@ def token_efficiency(
 ) -> list[TokenEfficiency]:
     """Each group's efficiency, by group name, then every answer's as :data:`ALL_GROUPS`; [] without answers."""
     answers = list(answers)
+    gpu_watts = _per(gpu_joules, seconds)
+    server_watts = _per(server_joules, seconds)
     total_tokens = sum(answer.tokens for answer in answers)
     groups = sorted({answer.group for answer in answers})
 
@@ -150,6 +181,8 @@ def token_efficiency(
             gpu_joules=share(gpu_joules, tokens),
             server_joules=share(server_joules, tokens),
             correct_answer_seconds=tuple(a.seconds for a in members if a.correct and a.seconds is not None),
+            gpu_watts=gpu_watts,
+            server_watts=server_watts,
         )
 
     if not answers:
