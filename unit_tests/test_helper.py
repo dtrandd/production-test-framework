@@ -3,6 +3,7 @@
 
 """Unit tests for helper module."""
 
+import os
 import threading
 import time
 from unittest.mock import MagicMock, patch
@@ -119,6 +120,30 @@ class TestRunCancellableCommand:
             timeout=0.4,
             cancel_event=threading.Event(),
             poll_interval=0.1,
+        )
+        assert "timed out" in r.stderr.lower()
+        assert time.monotonic() - start < 10
+
+    @pytest.mark.parametrize("keep_terminal", [False, True])
+    def test_child_session_and_group(self, keep_terminal):
+        r = run_cancellable_command(
+            ["python3", "-c", "import os; print(os.getsid(0), os.getpgid(0), os.getpid())"],
+            timeout=10.0,
+            cancel_event=threading.Event(),
+            keep_terminal=keep_terminal,
+        )
+        sid, pgid, pid = (int(v) for v in r.stdout.split())
+        assert pgid == pid
+        assert (sid == os.getsid(0)) is keep_terminal
+
+    def test_timeout_with_keep_terminal_terminates_the_group(self):
+        start = time.monotonic()
+        r = run_cancellable_command(
+            ["/bin/sh", "-c", "sleep 60 & sleep 60"],
+            timeout=0.4,
+            cancel_event=threading.Event(),
+            poll_interval=0.1,
+            keep_terminal=True,
         )
         assert "timed out" in r.stderr.lower()
         assert time.monotonic() - start < 10

@@ -95,6 +95,7 @@ def run_cancellable_command(
     stdin_data: str | None = None,
     text: bool = True,
     env: Mapping[str, str] | None = None,
+    keep_terminal: bool = False,
 ) -> CommandResult:
     """
     Run a command via Popen; return when the process exits, *timeout* is reached,
@@ -108,6 +109,8 @@ def run_cancellable_command(
         stdin_data: Optional string written to stdin.
         text: Decode stdout/stderr as text.
         env: Environment for the child; the caller's when None.
+        keep_terminal: Run the child in its own process group of the caller's session instead of a new
+            session, so it keeps the caller's controlling terminal (sudo credentials cached there, /dev/tty).
 
     Returns:
         CommandResult; returncode -1 for timeout, cancel, or internal errors.
@@ -154,7 +157,8 @@ def run_cancellable_command(
             stderr=subprocess.PIPE,
             text=text,
             env=env,
-            start_new_session=True,
+            start_new_session=not keep_terminal,
+            process_group=0 if keep_terminal else None,
         )
     except FileNotFoundError:
         return CommandResult(
