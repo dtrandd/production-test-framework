@@ -18,9 +18,9 @@ HEADERS = [
     "output tokens / answer",
     "output tokens / correct answer",
     "tokens on wrong answers %",
-    "run s / correct answer",
-    "median s to a correct answer",
-    "p90 s to a correct answer",
+    "run time (s) / correct answer",
+    "median time (s) to a correct answer",
+    "p90 time (s) to a correct answer",
     "GPU Wh / correct answer",
     "server Wh / correct answer",
 ]
