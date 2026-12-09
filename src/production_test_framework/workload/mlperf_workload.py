@@ -27,6 +27,7 @@ from typing import Any, ClassVar
 import requests
 
 from production_test_framework.ssh import CommandResult
+from production_test_framework.token_efficiency import Answer, read_graded_answers
 from production_test_framework.workload.harness import HarnessInstallError, HarnessWorkload, VenvHarness, tail
 from production_test_framework.workload.inferencex_workload import benchmark_option_argv
 
@@ -141,6 +142,7 @@ class Benchmark:
     *reference_dir*, with ``{log}``, ``{dataset}``, ``{tokenizer}``, ``{count}`` and ``{run_dir}``
     filled in. *scores_any_tokenizer* is False when it decodes with the reference model's tokenizer
     whatever model was served, so only the reference model's accuracy runs can be scored.
+    *graded_answers* names the file in the run directory where the evaluation grades each answer.
     """
 
     name: str
@@ -160,6 +162,7 @@ class Benchmark:
     accuracy_generation: Mapping[str, Any] = field(default_factory=dict)
     scores_any_tokenizer: bool = True
     graders: bool = False
+    graded_answers: str | None = None
 
     def dataset_for(self, mode: str) -> DatasetFile:
         return self.accuracy_dataset if mode == "accuracy" and self.accuracy_dataset else self.dataset
@@ -288,12 +291,14 @@ BENCHMARKS: dict[str, Benchmark] = {
                 "{tokenizer}",
                 "--output-file",
                 "{run_dir}/accuracy.json",
+                "--verbose",
             ),  # fmt: skip
             targets=(
                 AccuracyTarget("exact_match", 83.13 * 0.99),
                 AccuracyTarget("tokens_per_sample", maximum=9999 * 1.1),
             ),
             graders=True,
+            graded_answers="accuracy.json",
         ),
     )
 }
@@ -447,7 +452,8 @@ def tokens_per_sample(accuracy_log: Path) -> float | None:
 class MlperfResult:
     """
     One MLPerf run: LoadGen's detail log entries (:attr:`detail`) and summary, the SUT's request
-    counts, and in accuracy mode the evaluation's scores, whose failure to compute is recorded here.
+    counts, and in accuracy mode the evaluation's scores, whose failure to compute is recorded here,
+    and each answer's grade where the evaluation gives them.
     """
 
     run_dir: Path
@@ -457,6 +463,7 @@ class MlperfResult:
     sut_stats: dict[str, Any]
     accuracy: dict[str, float] = field(default_factory=dict)
     accuracy_error: str = ""
+    answers: list[Answer] = field(default_factory=list)
 
     @property
     def requests(self) -> int:
@@ -603,6 +610,8 @@ class MlperfWorkload(HarnessWorkload):
         )
         if self._mode == "accuracy":
             outcome.accuracy, outcome.accuracy_error = self._evaluate(sut_stats.get("samples"))
+            if self._benchmark.graded_answers:
+                outcome.answers = read_graded_answers(self._run_dir / self._benchmark.graded_answers)
         return outcome
 
     def _evaluate(self, count: int | None) -> tuple[dict[str, float], str]:

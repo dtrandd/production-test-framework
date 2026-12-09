@@ -10,6 +10,7 @@ from ..workload.workload import WorkloadResult
 from .environment import benchmark_option_rows, display_path
 from .formatting import convert_time, format_cell, format_number
 from .power import report_power
+from .token_efficiency import report_token_efficiency
 
 __all__ = ["report_mlperf_configuration", "report_mlperf_result"]
 
@@ -108,12 +109,16 @@ def report_mlperf_result(
     power: PowerSummary | None,
     check_accuracy: bool,
 ) -> None:
-    """Write *result* into *reporter*: LoadGen's result, the accuracy scores, the power, and LoadGen's summary."""
+    """
+    Write *result* into *reporter*: LoadGen's result, the accuracy scores, the power, the token
+    efficiency of graded answers, and LoadGen's summary.
+    """
     match result.result:
         case MlperfResult() as mlperf:
             reporter.note(f"MLPerf artifacts: {display_path(mlperf.run_dir)}")
             _report_tables(reporter, workload, mlperf, check_accuracy)
             report_power(reporter, power)
+            report_token_efficiency(reporter, mlperf.answers, power)
             reporter.output(mlperf.summary, title="LoadGen summary (mlperf_log_summary.txt)")
         case str() as text:
             reporter.output(text, title=f"Workload output -- MLPerf ({result.status.value})")
