@@ -20,7 +20,7 @@ import json
 import re
 import subprocess
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -46,8 +46,10 @@ __all__ = [
     "MlperfInstallError",
     "MlperfResult",
     "MlperfWorkload",
+    "SampleTime",
     "parse_detail_log",
     "parse_scores",
+    "read_sample_times",
 ]
 
 INFERENCE_REPO = "https://github.com/mlcommons/inference.git"
@@ -317,6 +319,7 @@ DETAIL_LOG = "mlperf_log_detail.txt"
 SUMMARY_LOG = "mlperf_log_summary.txt"
 ACCURACY_LOG = "mlperf_log_accuracy.json"
 SUT_STATS = "sut_stats.json"
+SAMPLE_TIMES = "sample_times.json"
 
 EVALUATION_TIMEOUT = 3 * 3600.0
 DOWNLOAD_CHUNK = 1 << 20
@@ -446,6 +449,35 @@ def tokens_per_sample(accuracy_log: Path) -> float | None:
     for entry in entries:
         counts.setdefault(entry["qsl_idx"], len(entry["data"]) // 8)
     return sum(counts.values()) / len(counts) if counts else None
+
+
+@dataclass(frozen=True)
+class SampleTime:
+    """One sample's times in seconds from mlperf_sut_openai.py's start; first_token only when streamed."""
+
+    index: int
+    issued: float
+    sent: float
+    first_token: float | None
+    finished: float
+    tokens: int
+    failed: bool
+
+    @property
+    def seconds(self) -> float:
+        """From LoadGen issuing the sample to its answer, waiting for a free request slot included."""
+        return self.finished - self.issued
+
+
+def read_sample_times(path: Path) -> dict[int, SampleTime]:
+    """Each sample's times in mlperf_sut_openai.py's sample_times.json, by dataset index; {} when unreadable."""
+    try:
+        content = json.loads(path.read_text(encoding="utf-8"))
+        columns = content["columns"]
+        times = [SampleTime(**dict(zip(columns, row, strict=True))) for row in content["rows"]]
+    except OSError, ValueError, KeyError, TypeError:
+        return {}
+    return {time.index: time for time in times}
 
 
 @dataclass
@@ -611,7 +643,11 @@ class MlperfWorkload(HarnessWorkload):
         if self._mode == "accuracy":
             outcome.accuracy, outcome.accuracy_error = self._evaluate(sut_stats.get("samples"))
             if self._benchmark.graded_answers:
-                outcome.answers = read_graded_answers(self._run_dir / self._benchmark.graded_answers)
+                times = read_sample_times(self._run_dir / SAMPLE_TIMES)
+                outcome.answers = [
+                    replace(answer, seconds=times[answer.sample].seconds) if answer.sample in times else answer
+                    for answer in read_graded_answers(self._run_dir / self._benchmark.graded_answers)
+                ]
         return outcome
 
     def _evaluate(self, count: int | None) -> tuple[dict[str, float], str]:

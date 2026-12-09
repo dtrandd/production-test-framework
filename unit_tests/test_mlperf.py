@@ -18,6 +18,7 @@ from production_test_framework.reporting import mlperf as report_mlperf
 from production_test_framework.reporting.formatting import ReportFormat
 from production_test_framework.reporting.report import Reporter
 from production_test_framework.ssh import CommandResult
+from production_test_framework.token_efficiency import Answer
 from production_test_framework.workload.harness import HarnessInstallError
 from production_test_framework.workload.mlperf_workload import (
     BENCHMARKS,
@@ -27,8 +28,10 @@ from production_test_framework.workload.mlperf_workload import (
     MlperfInstallError,
     MlperfResult,
     MlperfWorkload,
+    SampleTime,
     parse_detail_log,
     parse_scores,
+    read_sample_times,
     tokens_per_sample,
 )
 from production_test_framework.workload.workload import WorkloadResult, WorkloadStatus
@@ -287,6 +290,41 @@ class TestMlperfWorkload:
         assert "boom" in workload.log_path.read_text()
 
 
+def _write_sample_times(path, rows):
+    columns = ["index", "issued", "sent", "first_token", "finished", "tokens", "failed"]
+    path.write_text(json.dumps({"columns": columns, "rows": rows}), encoding="utf-8")
+
+
+class TestSampleTimes:
+    def test_reads_each_sample_by_index(self, tmp_path):
+        path = tmp_path / "sample_times.json"
+        _write_sample_times(path, [[3, 0.5, 1.0, None, 41.5, 900, False]])
+        [(index, time)] = read_sample_times(path).items()
+        assert index == 3
+        assert time.seconds == 41.0
+
+    @pytest.mark.parametrize("content", ["not json", '{"rows": []}', '{"columns": ["index"], "rows": [[1, 2]]}'])
+    def test_unreadable_gives_none(self, tmp_path, content):
+        path = tmp_path / "sample_times.json"
+        path.write_text(content)
+        assert read_sample_times(path) == {}
+
+    def test_graded_answers_get_their_sample_times(self, harness, tmp_path):
+        workload = _workload(harness, tmp_path, benchmark="gpt-oss-120b", model="Qwen/Qwen3-8B", mode="accuracy")
+        workload.run_dir.mkdir(parents=True)
+        _write_detail(workload.run_dir / "mlperf_log_detail.txt", {})
+        (workload.run_dir / "sut_stats.json").write_text(json.dumps({**SUT_STATS, "samples": 4395}))
+        details = [
+            {"qsl_idx": 0, "dataset": "aime25", "is_correct": True, "token_count": 10},
+            {"qsl_idx": 1, "dataset": "aime25", "is_correct": False, "token_count": 20},
+        ]
+        (workload.run_dir / "accuracy.json").write_text(json.dumps({"detailed_results": details}))
+        _write_sample_times(workload.run_dir / "sample_times.json", [[0, 0.0, 0.0, None, 12.5, 10, False]])
+        with patch.object(workload, "_evaluate", return_value=({"exact_match": 50.0}, "")):
+            result = workload.parse_output(CommandResult(0, "", ""))
+        assert result.answers == [Answer(0, "aime25", True, 10, 12.5), Answer(1, "aime25", False, 20)]
+
+
 class TestMlperfParsing:
     def test_detail_log_keeps_the_last_value_of_each_key(self, tmp_path):
         path = tmp_path / "detail.txt"
@@ -465,7 +503,7 @@ class TestSutQueries:
 
         async def run():
             openai_sut.slots = asyncio.Semaphore(1)
-            await openai_sut._query(7, 0)
+            await openai_sut._query(7, 0, 1.5)
 
         with patch.object(sut, "respond", lambda callback, *rest, **kw: calls.append((callback, *rest, kw))):
             asyncio.run(run())
@@ -497,3 +535,21 @@ class TestSutQueries:
     def test_a_response_without_tokens_is_an_error(self, sut):
         openai_sut, _ = self._query(sut, _Response(body={"choices": [{"token_ids": []}]}))
         assert openai_sut.stats["error_messages"] == ["sample 0: RuntimeError: the server returned no token ids"]
+
+    def test_offline_records_the_sample_times_without_a_first_token(self, sut):
+        openai_sut, _ = self._query(sut, _Response(body={"choices": [{"token_ids": [4, 5, 6]}]}))
+        [(index, issued, sent, first_token, finished, tokens, failed)] = openai_sut.sample_times
+        assert (index, issued, first_token, tokens, failed) == (0, 1.5, None, 3, False)
+        assert sent <= finished
+
+    def test_streaming_records_the_first_token_time(self, sut):
+        openai_sut, _ = self._query(sut, _Response(lines=_streamed(4, 5, 6)), scenario="Server")
+        [row] = openai_sut.sample_times
+        assert row[2] <= row[3] <= row[4]
+
+    def test_a_failed_request_is_recorded_as_failed(self, sut):
+        openai_sut, _ = self._query(sut, _Response(status=500), scenario="Server")
+        assert openai_sut.sample_times[0][5:] == [0, True]
+
+    def test_sample_time_columns_match_sample_time(self, sut):
+        assert sut.SAMPLE_TIME_COLUMNS == list(SampleTime.__dataclass_fields__)

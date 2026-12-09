@@ -55,6 +55,23 @@ class TestTokenEfficiency:
         rows = token_efficiency([Answer(0, "gpqa", True, 10)])
         assert [row.group for row in rows] == [ALL_GROUPS]
 
+    def test_time_to_a_correct_answer_takes_only_correct_timed_answers(self):
+        answers = [
+            *(Answer(i, "gpqa", True, 10, float(seconds)) for i, seconds in enumerate([10, 20, 30, 40, 50])),
+            Answer(5, "gpqa", False, 10, 500.0),
+            Answer(6, "gpqa", True, 10),
+        ]
+        [total] = token_efficiency(answers)
+        assert total.correct_answer_seconds == (10.0, 20.0, 30.0, 40.0, 50.0)
+        assert total.median_seconds_to_correct == 30.0
+        assert total.p90_seconds_to_correct == 46.0
+
+    def test_time_to_a_correct_answer_with_one_or_no_times(self):
+        [one] = token_efficiency([Answer(0, "gpqa", True, 10, 7.0)])
+        assert (one.median_seconds_to_correct, one.p90_seconds_to_correct) == (7.0, 7.0)
+        [none] = token_efficiency([Answer(0, "gpqa", True, 10)])
+        assert (none.median_seconds_to_correct, none.p90_seconds_to_correct) == (None, None)
+
     def test_no_answers(self):
         assert token_efficiency([]) == []
 
@@ -115,4 +132,4 @@ class TestRunEfficiency:
     def test_rows(self):
         rows = token_efficiency_rows(run_efficiency(ANSWERS, None))
         assert rows[-1][:7] == ["all", "4", "3", "75.0", "125", "167", "60.0"]
-        assert rows[-1][7:] == ["-", "-", "-"]
+        assert rows[-1][7:] == ["-", "-", "-", "-", "-"]

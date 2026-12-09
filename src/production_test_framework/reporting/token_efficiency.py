@@ -18,16 +18,20 @@ HEADERS = [
     "output tokens / answer",
     "output tokens / correct answer",
     "tokens on wrong answers %",
-    "s / correct answer",
+    "run s / correct answer",
+    "median s to a correct answer",
+    "p90 s to a correct answer",
     "GPU Wh / correct answer",
     "server Wh / correct answer",
 ]
 
 CAPTION = (
-    "Per correct answer: every output token, second and watt-hour the group used, wrong answers' "
-    "included, divided by its correct answers. Answers are batched, so each group's share of the run's "
-    "time and energy is its share of the output tokens. Time and energy cover the power sampling window, "
-    "from the workload's start to the poll that saw it finish."
+    "Per correct answer: every output token, second of the run and watt-hour the group used, wrong "
+    "answers' included, divided by its correct answers. Answers are batched, so each group's share of "
+    "the run's time and energy is its share of the output tokens; the run's time and energy cover the "
+    "power sampling window, from the workload's start to the poll that saw it finish. Time to a correct "
+    "answer is each correct answer's own, from LoadGen issuing its question to the answer, queueing "
+    "behind other questions included."
 )
 
 
@@ -59,6 +63,8 @@ def token_efficiency_rows(rows: Sequence[TokenEfficiency]) -> list[list[str]]:
             format_number(row.tokens_per_correct, ".0f"),
             _percent(row.wasted_token_share),
             format_number(row.seconds_per_correct, ".2f"),
+            format_number(row.median_seconds_to_correct, ".1f"),
+            format_number(row.p90_seconds_to_correct, ".1f"),
             format_number(row.gpu_wh_per_correct, ".3f"),
             format_number(row.server_wh_per_correct, ".3f"),
         ]

@@ -5,11 +5,14 @@ Token efficiency: what each correct answer cost in output tokens, time and energ
 
 A graded run's answers (each one's group, whether it was correct and the tokens generated for it)
 are combined with the run's duration and the energy a power sampler measured. Answers are batched,
-so a group's share of the time and energy is its share of the tokens generated.
+so a group's share of the run's time and energy is its share of the tokens generated. Where each
+answer's own time is known, from its question being issued to its answer, a group also has the
+median and 90th percentile of its correct answers' times.
 """
 
 import itertools
 import json
+import statistics
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,12 +36,16 @@ JOULES_PER_WH = 3600.0
 
 @dataclass(frozen=True)
 class Answer:
-    """One graded answer: its sample, its group (e.g. the dataset), whether it was correct, its output tokens."""
+    """
+    One graded answer: its sample, its group (e.g. the dataset), whether it was correct, its output
+    tokens, and the seconds from its question being issued to its answer, where known.
+    """
 
     sample: int
     group: str
     correct: bool
     tokens: int
+    seconds: float | None = None
 
 
 @dataclass(frozen=True)
@@ -53,6 +60,7 @@ class TokenEfficiency:
     seconds: float | None = None
     gpu_joules: float | None = None
     server_joules: float | None = None
+    correct_answer_seconds: tuple[float, ...] = ()
 
     @property
     def accuracy(self) -> float | None:
@@ -83,6 +91,18 @@ class TokenEfficiency:
     @property
     def server_wh_per_correct(self) -> float | None:
         return self._per_correct(self.server_joules, JOULES_PER_WH)
+
+    @property
+    def median_seconds_to_correct(self) -> float | None:
+        """The median time from a question being issued to a correct answer."""
+        return statistics.median(self.correct_answer_seconds) if self.correct_answer_seconds else None
+
+    @property
+    def p90_seconds_to_correct(self) -> float | None:
+        times = self.correct_answer_seconds
+        if len(times) < 2:
+            return times[0] if times else None
+        return statistics.quantiles(times, n=10, method="inclusive")[-1]
 
     @property
     def correct_per_gpu_wh(self) -> float | None:
@@ -129,6 +149,7 @@ def token_efficiency(
             seconds=share(seconds, tokens),
             gpu_joules=share(gpu_joules, tokens),
             server_joules=share(server_joules, tokens),
+            correct_answer_seconds=tuple(a.seconds for a in members if a.correct and a.seconds is not None),
         )
 
     if not answers:
