@@ -109,7 +109,9 @@ def _switches_table(result: DiscoveryResult, entries: list[dict]) -> Table:
 def _topology_table(result: DiscoveryResult) -> Table:
     """Which switch port each host NIC is cabled to."""
     roles = _roles(result)
-    table = _table("Topology", "Switch", "Port", "Port state", "Host", "Interface", "NIC link", "Network", "Found by")
+    table = _table(
+        "Topology", "Switch", "Switch port", "Port state", "Host", "Host interface", "Host link", "Network", "Found by"
+    )
     interfaces = {(f.hostname, i.name): i for f in result.hosts for i in f.interfaces}
     previous = None
     ordered = sorted(result.links, key=lambda link: (link.switch, _natural_key(link.port), link.host, link.interface))
