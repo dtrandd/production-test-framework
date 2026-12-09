@@ -8,6 +8,7 @@ import re
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
+from enum import StrEnum
 from typing import Any
 
 from ... import gpus
@@ -15,6 +16,7 @@ from ... import gpus
 __all__ = [
     "CpuInfo",
     "HostFacts",
+    "LinkState",
     "LldpLink",
     "NetInterface",
     "parse_bmc_address",
@@ -38,6 +40,12 @@ class CpuInfo:
     max_mhz: float | None = None
 
 
+class LinkState(StrEnum):
+    UP = "up"
+    NO_CARRIER = "no carrier"
+    ADMIN_DOWN = "admin down"
+
+
 @dataclass(frozen=True)
 class NetInterface:
     """A network interface; *addresses* are its IPv4 addresses with prefix, e.g. ``10.0.0.5/24``."""
@@ -50,6 +58,7 @@ class NetInterface:
     speed_mbps: int | None = None
     physical: bool = False
     rdma_device: str | None = None
+    link: LinkState | None = None
 
 
 @dataclass(frozen=True)
@@ -159,6 +168,15 @@ def _json_list(text: str) -> list[dict[str, Any]]:
     return [entry for entry in data if isinstance(entry, dict)] if isinstance(data, list) else []
 
 
+def _link_state(flags: Any) -> LinkState | None:
+    """From the interface flags: UP is the admin state, LOWER_UP the carrier."""
+    if not isinstance(flags, list):
+        return None
+    if "UP" not in flags:
+        return LinkState.ADMIN_DOWN
+    return LinkState.UP if "LOWER_UP" in flags else LinkState.NO_CARRIER
+
+
 def parse_ip_addr(text: str) -> list[NetInterface]:
     """``ip -j addr``; only IPv4 addresses are kept, since the inventory format is IPv4."""
     interfaces = []
@@ -175,6 +193,7 @@ def parse_ip_addr(text: str) -> list[NetInterface]:
                 link_type=str(entry.get("link_type", "")),
                 addresses=addresses,
                 master=entry.get("master"),
+                link=_link_state(entry.get("flags")),
             )
         )
     return interfaces

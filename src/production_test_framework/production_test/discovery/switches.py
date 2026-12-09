@@ -6,19 +6,23 @@ import logging
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
 from ...cluster_config import Switch
 from ...switch.mac import normalize_mac
+from ...switch.models import NetworkSwitchStatus, Port
 from ...switch.network_switch import NetworkSwitch
 from .parsers import HostFacts
 
 __all__ = [
     "DiscoveredSwitch",
     "SwitchLink",
+    "SwitchReadout",
     "guess_switch_type",
     "links_from_lldp",
-    "links_from_mac_tables",
+    "port_state",
+    "read_switches",
 ]
 
 _log = logging.getLogger(__name__)
@@ -38,9 +42,31 @@ class SwitchLink:
 
 @dataclass(frozen=True)
 class DiscoveredSwitch:
+    """A switch a host's LLDP named; *description* is its LLDP system description, which names its OS version."""
+
     name: str
     mgmt_address: str | None = None
     type: str | None = None
+    description: str | None = None
+
+
+@dataclass
+class SwitchReadout:
+    """What the inventory switches gave: MAC table links, port states by (switch, port), status by switch, failures."""
+
+    links: list[SwitchLink] = field(default_factory=list)
+    ports: dict[tuple[str, str], Port] = field(default_factory=dict)
+    status: dict[str, NetworkSwitchStatus] = field(default_factory=dict)
+    notes: list[str] = field(default_factory=list)
+
+
+def port_state(port: Port | None) -> str | None:
+    """``up``, ``down`` or ``admin down``; None when the switch did not report it."""
+    if port is None:
+        return None
+    if port.admin_up is False:
+        return "admin down"
+    return None if port.oper_up is None else "up" if port.oper_up else "down"
 
 
 _TYPE_HINTS = (
@@ -80,10 +106,9 @@ def links_from_lldp(hosts: Iterable[HostFacts]) -> tuple[list[SwitchLink], dict[
             )
             known = switches.get(name)
             if known is None or (known.mgmt_address is None and neighbour.mgmt_address):
+                description = neighbour.description or (known.description if known else None)
                 switches[name] = DiscoveredSwitch(
-                    name,
-                    neighbour.mgmt_address,
-                    guess_switch_type(neighbour.description),
+                    name, neighbour.mgmt_address, guess_switch_type(description), description
                 )
     return links, switches
 
@@ -97,34 +122,47 @@ def _host_macs(hosts: Iterable[HostFacts]) -> dict[str, tuple[str, str]]:
     }
 
 
-def links_from_mac_tables(
+def read_switches(
     hosts: Sequence[HostFacts],
     credentials: Iterable[Switch],
     factory: Callable[[str, str, str, str], NetworkSwitch],
-) -> tuple[list[SwitchLink], list[str]]:
+) -> SwitchReadout:
     """
-    Links read from the switches' MAC tables, and a note per switch that could not be read.
-    A MAC learned on several ports, on one switch or several, is placed on the port with the
-    fewest MACs: the edge port it is cabled to, rather than an uplink.
+    Read each switch's MAC table, port states and status in one session. A MAC learned on several
+    ports, on one switch or several, is placed on the port with the fewest MACs: the edge
+    port it is cabled to, rather than an uplink.
     """
     owners = _host_macs(hosts)
-    notes: list[str] = []
+    readout = SwitchReadout()
     places: dict[str, tuple[int, str, str]] = {}
     for switch in credentials:
         try:
             with closing(factory(switch.type, switch.ip, switch.username, switch.password)) as client:
                 entries = client.mac_table
+                ports = _read_optional(client, "ports", f"switch {switch.name}: port states", readout.notes)
+                status = _read_optional(client, "status", f"switch {switch.name}: status", readout.notes)
         except Exception as exc:  # a driver failure only loses this switch's links
             _log.warning("switch %s: could not read its MAC table: %s", switch.name, exc)
-            notes.append(f"switch {switch.name}: MAC table not read ({type(exc).__name__})")
+            readout.notes.append(f"switch {switch.name}: MAC table not read ({type(exc).__name__})")
             continue
+        readout.ports |= {(switch.name, port.id): port for port in ports or []}
+        if status is not None:
+            readout.status[switch.name] = status
         load = Counter(entry.port for entry in entries)
         for entry in entries:
             mac = normalize_mac(entry.mac)
             if mac in owners and (mac not in places or load[entry.port] < places[mac][0]):
                 places[mac] = (load[entry.port], switch.name, entry.port)
-    links = []
     for mac, (_, switch_name, port) in sorted(places.items()):
         host, interface = owners[mac]
-        links.append(SwitchLink(host, interface, mac, switch_name, port, "mac-table"))
-    return links, notes
+        readout.links.append(SwitchLink(host, interface, mac, switch_name, port, "mac-table"))
+    return readout
+
+
+def _read_optional(client: NetworkSwitch, attribute: str, what: str, notes: list[str]) -> Any:
+    try:
+        return getattr(client, attribute)
+    except Exception as exc:  # the MAC table is still worth having without this
+        _log.warning("%s not read: %s", what, exc)
+        notes.append(f"{what} not read ({type(exc).__name__})")
+        return None

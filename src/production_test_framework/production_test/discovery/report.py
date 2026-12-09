@@ -10,7 +10,8 @@ from rich.table import Table
 from rich.text import Text
 
 from ...cluster_config import PLACEHOLDER, is_filled
-from .network import Role
+from .network import Role, links_down
+from .switches import port_state
 
 if TYPE_CHECKING:
     from .stage import DiscoveryResult
@@ -37,10 +38,21 @@ def _roles(result: DiscoveryResult) -> dict[tuple[str, str], str]:
     return {(host, item.interface.name): str(item.role) for host, items in result.classified.items() for item in items}
 
 
+def _state_text(state: str | None) -> str | Text:
+    if state is None:
+        return Text("-", style="dim")
+    return Text(str(state), style="green" if state == "up" else "red")
+
+
 def _hosts_table(result: DiscoveryResult) -> Table:
     table = _table("Discovered hosts", "Host", "CPU", "Memory", "GPUs", "Frontend", "Backend", "Notes")
     for facts in result.hosts:
-        roles = [c.role for c in result.classified.get(facts.hostname, [])]
+        classified = result.classified.get(facts.hostname, [])
+        roles = [c.role for c in classified]
+        down = [f"{c.interface.name} link down ({c.interface.link})" for c in links_down(classified)]
+        notes = Text("; ".join(facts.warnings), style="yellow")
+        if down:
+            notes.append(("; " if facts.warnings else "") + "; ".join(down), style="red")
         cpu = facts.cpu
         table.add_row(
             facts.hostname,
@@ -49,17 +61,34 @@ def _hosts_table(result: DiscoveryResult) -> Table:
             facts.gpu_summary(),
             str(roles.count(Role.FRONTEND)),
             str(roles.count(Role.BACKEND)),
-            Text("; ".join(facts.warnings), style="yellow"),
+            notes,
         )
     for target, reason in result.failures.items():
         table.add_row(target, "", "", "", "", "", Text(f"not reached: {reason}", style="red"))
     return table
 
 
+def _model_and_software(result: DiscoveryResult, entry: dict) -> tuple[str | Text, str | Text]:
+    """From the switch's own status when it was read, else from the LLDP description the hosts saw."""
+    if status := result.switch_status.get(entry.get("name")):
+        software = status.software_version or "-"
+        if status.firmware_version and status.firmware_version != status.software_version:
+            software = f"{software} (firmware {status.firmware_version})"
+        return status.model or "-", software
+    lldp = result.lldp_switches.get(entry.get("name")) or next(
+        (s for s in result.lldp_switches.values() if s.mgmt_address and s.mgmt_address == entry.get("ip")), None
+    )
+    description = (lldp.description if lldp else None) or "-"
+    return Text("-", style="dim"), Text(description.partition(" running on ")[0], style="dim")
+
+
 def _switches_table(result: DiscoveryResult, entries: list[dict]) -> Table:
     """The switches the inventory lists, with what discovery saw of each."""
     roles = _roles(result)
-    table = _table("Switches", "Switch", "Type", "Management IP", "Found by", "Host links", "Networks", "Credentials")
+    table = _table(
+        "Switches",
+        "Switch", "Type", "Management IP", "Model", "Software", "Found by", "Host links", "Networks", "Credentials",
+    )  # fmt: skip
     for entry in entries:
         links = [link for link in result.links if link.switch == entry.get("name")]
         networks = {roles.get((link.host, link.interface), "unclassified") for link in links}
@@ -68,6 +97,7 @@ def _switches_table(result: DiscoveryResult, entries: list[dict]) -> Table:
             str(entry.get("name")),
             _value_or_placeholder(entry.get("type")),
             _value_or_placeholder(entry.get("ip")),
+            *_model_and_software(result, entry),
             ", ".join(sorted({link.source for link in links})) or "inventory",
             str(len(links)),
             ", ".join(sorted(networks)) or "-",
@@ -79,16 +109,20 @@ def _switches_table(result: DiscoveryResult, entries: list[dict]) -> Table:
 def _topology_table(result: DiscoveryResult) -> Table:
     """Which switch port each host NIC is cabled to."""
     roles = _roles(result)
-    table = _table("Topology", "Switch", "Port", "Host", "Interface", "Network", "Found by")
+    table = _table("Topology", "Switch", "Port", "Port state", "Host", "Interface", "NIC link", "Network", "Found by")
+    interfaces = {(f.hostname, i.name): i for f in result.hosts for i in f.interfaces}
     previous = None
     ordered = sorted(result.links, key=lambda link: (link.switch, _natural_key(link.port), link.host, link.interface))
     for link in ordered:
         role = roles.get((link.host, link.interface), "unclassified")
+        nic = interfaces.get((link.host, link.interface))
         table.add_row(
             link.switch if link.switch != previous else "",
             link.port,
+            _state_text(port_state(result.ports.get((link.switch, link.port)))),
             link.host,
             link.interface,
+            _state_text(nic.link if nic else None),
             Text(role, style="dim") if role == "unclassified" else role,
             link.source,
         )

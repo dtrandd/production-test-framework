@@ -7,9 +7,9 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
-from .parsers import HostFacts, NetInterface
+from .parsers import HostFacts, LinkState, NetInterface
 
-__all__ = ["BACKEND_MIN_MBPS", "Classified", "Role", "classify_interfaces", "subnets"]
+__all__ = ["BACKEND_MIN_MBPS", "Classified", "Role", "classify_interfaces", "links_down", "subnets"]
 
 #: A physical NIC this fast, carrying no default route, is taken for a data-plane NIC.
 BACKEND_MIN_MBPS = 100_000
@@ -100,6 +100,15 @@ def classify_interfaces(
             role, reason = _role(interface, facts, frontend_networks, backend_networks, known_frontend, known_backend)
             classified.append(Classified(interface, role, reason))
     return classified
+
+
+def links_down(classified: Iterable[Classified]) -> list[Classified]:
+    """The frontend and backend interfaces whose link is known to be down."""
+    return [
+        item
+        for item in classified
+        if item.role is not Role.UNCLASSIFIED and item.interface.link not in (None, LinkState.UP)
+    ]
 
 
 def subnets(classified: Iterable[Classified]) -> tuple[dict[str, str], list[str]]:

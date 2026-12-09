@@ -4,10 +4,11 @@
 """Unit tests for the production test's settings, runner, status display and command line."""
 
 import io
+import json
 import logging
 from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import yaml
@@ -19,6 +20,7 @@ from production_test_framework.production_test import cli, log, settings, status
 from production_test_framework.production_test.discovery import probe
 from production_test_framework.production_test.runner import RunContext, Runner, State, StatusEvent
 from production_test_framework.ssh import CommandResult
+from production_test_framework.switch.models import NetworkSwitchStatus, Port
 
 FIXTURES = Path(__file__).parent / "fixtures" / "discovery"
 
@@ -250,6 +252,8 @@ class TestCli:
         topology = lines[next(i for i, line in enumerate(lines) if "Topology" in line) :]
         row = next(line for line in topology if "swp21" in line)
         assert "gpu-node-01" in row and "eno1" in row and "frontend" in row
+        leaf = next(line for line in switches if "leaf-01" in line)
+        assert "Arista Networks EOS version 4.32.1F" in leaf
 
     def test_unknown_switch_type_is_not_queried(self, tmp_path):
         inventory = tmp_path / "cluster.yaml"
@@ -260,7 +264,36 @@ class TestCli:
         assert result.exit_code == 0, result.output
         factory.assert_not_called()
         text = (tmp_path / "discovered-inventory.yaml").read_text()
-        assert "switch leaf1: MAC table not read (type: Input should be 'nvidia-cumulus'" in text
+        assert "switch leaf1: not queried (type: Input should be 'nvidia-cumulus'" in text
+
+    def test_links_that_are_down_are_reported(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("COLUMNS", "200")
+        inventory = tmp_path / "cluster.yaml"
+        switch = {"name": "mgmt-sw-01", "type": "nvidia-cumulus", "ip": "198.51.100.2", "username": "u"}
+        switch["password"] = "p"
+        inventory.write_text(yaml.safe_dump({"switches": [switch]}))
+        status = NetworkSwitchStatus("1d", "mgmt-sw-01", "Spectrum", "MSN2201", "MT0001", "13.2010.1234", "5.9.1")
+        fake = MagicMock(mac_table=[], ports=[Port("swp21", admin_up=True, oper_up=False)], status=status)
+        with patch("production_test_framework.production_test.discovery.stage.create_switch", return_value=fake):
+            result = self._discover(tmp_path, "-H", "198.51.100.21", "-i", str(inventory), "--query-switches")
+        assert result.exit_code == 0, result.output
+        text = (tmp_path / "discovered-inventory.yaml").read_text()
+        assert "gpu-node-01/ens2f0np0: backend NIC link is down (no carrier)" in text
+        assert "mgmt-sw-01/swp21: switch port to gpu-node-01/eno1 is down" in text
+        assert text.count("is down") == 2
+        raw = json.loads((tmp_path / "discovery.json").read_text())
+        assert raw["switchPorts"]["mgmt-sw-01"]["swp21"]["oper_up"] is False
+        assert raw["switches"]["mgmt-sw-01"]["status"]["software_version"] == "5.9.1"
+        assert raw["switches"]["leaf-01"] == {
+            "lldpDescription": "Arista Networks EOS version 4.32.1F running on an Arista DCS-7060X6",
+            "status": None,
+        }
+        switch_row = next(line for line in result.output.splitlines() if "│ mgmt-sw-01" in line and "MSN2201" in line)
+        assert "5.9.1 (firmware 13.2010.1234)" in switch_row
+        row = next(line for line in result.output.splitlines() if "swp21" in line and "eno1" in line)
+        assert "down" in row and "up" in row
+        assert "ens2f0np0 link down (no carrier)" in result.output
+        assert "discover: warn" in (tmp_path / "production-test.log").read_text()
 
     def test_one_host_failing_to_parse_keeps_the_others(self, tmp_path):
         def probe_or_raise(host, timeout=120):

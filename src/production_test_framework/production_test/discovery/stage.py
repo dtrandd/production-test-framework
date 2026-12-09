@@ -17,6 +17,7 @@ from rich.console import RenderableType
 from ...cluster_config import Switch, is_filled, validation_messages
 from ...helper import parallel_map
 from ...host import Host, PasswordHost, describe_ssh_failure, is_auth_failure
+from ...switch.models import NetworkSwitchStatus, Port
 from ...switch.switch_status import create_switch
 from ..runner import EventSink, RunContext, State, StatusEvent
 from . import network, seeds, switches, topology
@@ -24,7 +25,7 @@ from .inventory import InventoryDraft, build_inventory, dump_inventory, load_inv
 from .parsers import HostFacts, parse_host_facts
 from .probe import probe_host
 from .report import render_summary
-from .switches import SwitchLink
+from .switches import DiscoveredSwitch, SwitchLink, port_state
 
 __all__ = ["DiscoveryError", "DiscoveryResult", "DiscoveryStage"]
 
@@ -59,6 +60,10 @@ class DiscoveryResult:
     raw: dict[str, dict[str, str]] = field(default_factory=dict)
     classified: dict[str, list[network.Classified]] = field(default_factory=dict)
     links: list[SwitchLink] = field(default_factory=list)
+    ports: dict[tuple[str, str], Port] = field(default_factory=dict)
+    lldp_switches: dict[str, DiscoveredSwitch] = field(default_factory=dict)
+    switch_status: dict[str, NetworkSwitchStatus] = field(default_factory=dict)
+    link_problems: list[str] = field(default_factory=list)
     draft: InventoryDraft | None = None
     files: dict[str, Path] = field(default_factory=dict)
 
@@ -79,8 +84,22 @@ def _queryable_switches(inventory: dict[str, Any] | None) -> tuple[list[Switch],
         try:
             found.append(Switch.model_validate(entry))
         except ValidationError as exc:
-            notes.append(f"switch {entry.get('name')}: MAC table not read ({validation_messages(exc)[0]})")
+            notes.append(f"switch {entry.get('name')}: not queried ({validation_messages(exc)[0]})")
     return found, notes
+
+
+def _link_problems(result: DiscoveryResult) -> list[str]:
+    """A note for each frontend or backend NIC whose link is down, and each switch port a host is cabled to that is."""
+    problems = [
+        f"{host}/{item.interface.name}: {item.role} NIC link is down ({item.interface.link})"
+        for host, items in result.classified.items()
+        for item in network.links_down(items)
+    ]
+    for link in result.links:
+        state = port_state(result.ports.get((link.switch, link.port)))
+        if state not in (None, "up"):
+            problems.append(f"{link.switch}/{link.port}: switch port to {link.host}/{link.interface} is {state}")
+    return problems
 
 
 #: One ssh session per probe, so no ControlMaster is left running after the run.
@@ -95,13 +114,13 @@ class DiscoveryStage:
     def __init__(
         self,
         host_factory: Callable[..., Host] = _ONE_SESSION_HOST,
-        switch_factory: Callable[..., Any] = create_switch,
+        switch_factory: Callable[..., Any] | None = None,
         sweeper: Callable[..., list[str]] = seeds.sweep,
         password_host_factory: Callable[..., Host] = PasswordHost,
     ):
         self.host_factory = host_factory
         self.password_host_factory = password_host_factory
-        self.switch_factory = switch_factory
+        self.switch_factory = switch_factory or create_switch
         self.sweeper = sweeper
 
     def _targets(self, ctx: RunContext, inventory: dict[str, Any] | None, emit: EventSink) -> list[str]:
@@ -213,7 +232,8 @@ class DiscoveryStage:
 
         self._analyse(ctx, inventory, result, emit)
         self._write_files(ctx.output_dir, result)
-        return State.WARN if result.failures or any(h.warnings for h in result.hosts) else State.DONE
+        warned = result.failures or result.link_problems or any(h.warnings for h in result.hosts)
+        return State.WARN if warned else State.DONE
 
     def _analyse(self, ctx: RunContext, inventory: dict[str, Any] | None, result: DiscoveryResult, emit: EventSink):
         """Classify the hosts' interfaces, place them on switch ports, and draft the inventory."""
@@ -228,30 +248,37 @@ class DiscoveryStage:
         found_subnets, notes = network.subnets(item for items in result.classified.values() for item in items)
 
         links, found_switches = switches.links_from_lldp(result.hosts)
+        result.lldp_switches = found_switches
         if settings.query_switches:
-            links, switch_notes = self._add_mac_table_links(inventory, result.hosts, links, emit)
+            links, switch_notes = self._add_switch_links(inventory, result, links, emit)
             notes += switch_notes
         if not links:
             notes.append("no switch links found: install lldpd on the hosts, or set discovery.querySwitches")
         result.links = links
+        result.link_problems = _link_problems(result)
 
         draft = build_inventory(result.hosts, result.classified, links, found_switches, found_subnets, inventory)
-        draft.notes += notes + [f"{target}: not reached ({reason})" for target, reason in result.failures.items()]
+        draft.notes += notes + result.link_problems
+        draft.notes += [f"{target}: not reached ({reason})" for target, reason in result.failures.items()]
         result.draft = draft
 
-    def _add_mac_table_links(
-        self, inventory: dict[str, Any] | None, hosts: list[HostFacts], links: list[SwitchLink], emit: EventSink
+    def _add_switch_links(
+        self, inventory: dict[str, Any] | None, result: DiscoveryResult, links: list[SwitchLink], emit: EventSink
     ) -> tuple[list[SwitchLink], list[str]]:
         """*links* plus those the inventory switches' MAC tables give for NICs LLDP did not place."""
         queryable, notes = _queryable_switches(inventory)
         for switch in queryable:
-            emit(StatusEvent(self.name, f"switch {switch.name}", State.RUNNING, "reading MAC table"))
-        table_links, table_notes = switches.links_from_mac_tables(hosts, queryable, self.switch_factory)
+            emit(StatusEvent(self.name, f"switch {switch.name}", State.RUNNING, "reading MAC table, ports and status"))
+        readout = switches.read_switches(result.hosts, queryable, self.switch_factory)
+        result.ports, result.switch_status = readout.ports, readout.status
         for switch in queryable:
-            failed = any(note.startswith(f"switch {switch.name}:") for note in table_notes)
-            emit(StatusEvent(self.name, f"switch {switch.name}", State.WARN if failed else State.DONE))
+            failures = [note for note in readout.notes if note.startswith(f"switch {switch.name}:")]
+            status = readout.status.get(switch.name)
+            detail = "; ".join(failures) or (f"{status.model}, {status.software_version}" if status else "")
+            emit(StatusEvent(self.name, f"switch {switch.name}", State.WARN if failures else State.DONE, detail))
         placed = {(link.host, link.interface) for link in links}
-        return links + [link for link in table_links if (link.host, link.interface) not in placed], notes + table_notes
+        added = [link for link in readout.links if (link.host, link.interface) not in placed]
+        return links + added, notes + readout.notes
 
     @staticmethod
     def _write_files(out: Path, result: DiscoveryResult) -> None:
@@ -273,7 +300,17 @@ class DiscoveryStage:
             }
             for facts in result.hosts
         }
-        files["raw"].write_text(json.dumps({"hosts": raw, "failures": result.failures}, indent=2, default=str))
+        ports: dict[str, dict[str, Any]] = {}
+        for (switch, port_id), port in result.ports.items():
+            ports.setdefault(switch, {})[port_id] = dataclasses.asdict(port)
+        found = {
+            name: {"lldpDescription": switch.description, "status": None}
+            for name, switch in result.lldp_switches.items()
+        }
+        for name, status in result.switch_status.items():
+            found.setdefault(name, {"lldpDescription": None})["status"] = dataclasses.asdict(status)
+        raw_json = {"hosts": raw, "switches": found, "switchPorts": ports, "failures": result.failures}
+        files["raw"].write_text(json.dumps(raw_json, indent=2, default=str))
         if result.links:
             files |= {"dot": out / "topology.dot", "mermaid": out / "topology.mmd"}
             files["dot"].write_text(topology.to_dot(result.links))

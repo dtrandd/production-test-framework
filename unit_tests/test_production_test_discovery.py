@@ -11,7 +11,7 @@ import pytest
 from production_test_framework.cluster_config import Switch
 from production_test_framework.production_test.discovery import network, parsers, probe, seeds, switches, topology
 from production_test_framework.production_test.discovery.network import Role
-from production_test_framework.switch.models import MacEntry
+from production_test_framework.switch.models import MacEntry, NetworkSwitchStatus, Port
 
 FIXTURES = Path(__file__).parent / "fixtures" / "discovery"
 
@@ -101,6 +101,14 @@ class TestNvidiaHost:
         assert nvidia_host.interface("eno2").speed_mbps is None
         assert nvidia_host.default_routes == (("eno1", "198.51.100.1"),)
 
+    def test_link_states(self, nvidia_host):
+        links = {name: nvidia_host.interface(name).link for name in ("eno1", "eno2", "ens2f0np0")}
+        assert links == {
+            "eno1": parsers.LinkState.UP,
+            "eno2": parsers.LinkState.ADMIN_DOWN,
+            "ens2f0np0": parsers.LinkState.NO_CARRIER,
+        }
+
     def test_lldp(self, nvidia_host):
         assert nvidia_host.lldp[0] == parsers.LldpLink(
             "eno1",
@@ -148,6 +156,9 @@ class TestParsers:
             "eth0": (100000, True),
             "lo": (None, False),
         }
+
+    def test_link_state_unknown_without_flags(self):
+        assert parsers.parse_ip_addr('[{"ifname": "eth0", "link_type": "ether"}]')[0].link is None
 
     def test_plain_lscpu(self):
         cpu = parsers.parse_lscpu("Architecture: aarch64\nCPU(s): 72\nVendor ID: ARM\nModel name: Neoverse-V2\n")
@@ -239,6 +250,10 @@ class TestClassification:
         classified = network.classify_interfaces(nvidia_host, backend_macs=["02:00:00:00:01:02"])
         assert {c.interface.name: c.role for c in classified}["eno2"] is Role.BACKEND
 
+    def test_links_down(self, nvidia_host):
+        down = network.links_down(network.classify_interfaces(nvidia_host))
+        assert [(item.interface.name, item.role) for item in down] == [("ens2f0np0", Role.BACKEND)]
+
     def test_subnets(self, nvidia_host, amd_host):
         classified = network.classify_interfaces(nvidia_host) + network.classify_interfaces(amd_host)
         found, notes = network.subnets(classified)
@@ -253,6 +268,9 @@ class TestClassification:
         assert "backend, frontend" in notes[0]
 
 
+STATUS = NetworkSwitchStatus("1d", "leaf-02", "Spectrum", "MSN2201", "MT0001", "13.2010.1234", "5.9.1")
+
+
 def _switch(name: str, ip: str) -> Switch:
     return Switch(name=name, type="nvidia-cumulus", ip=ip, username="u", password="p")
 
@@ -264,7 +282,12 @@ class TestSwitches:
             ("gpu-node-01", "eno1", "mgmt-sw-01", "swp21"),
             ("gpu-node-01", "ens1f0np0", "leaf-01", "Ethernet1/1"),
         ]
-        assert found["mgmt-sw-01"] == switches.DiscoveredSwitch("mgmt-sw-01", "198.51.100.2", "nvidia-cumulus")
+        assert found["mgmt-sw-01"] == switches.DiscoveredSwitch(
+            "mgmt-sw-01",
+            "198.51.100.2",
+            "nvidia-cumulus",
+            "Cumulus Linux version 5.9.1 running on Mellanox Technologies Ltd. MSN2201",
+        )
         assert found["leaf-01"].type == "arista-eos"
 
     @pytest.mark.parametrize(
@@ -274,12 +297,15 @@ class TestSwitches:
     def test_guess_type(self, description, switch_type):
         assert switches.guess_switch_type(description) == switch_type
 
-    def test_links_from_mac_tables(self, amd_host):
+    def test_read_switches(self, amd_host):
         closed = []
 
         class FakeSwitch:
             def close(self):
                 closed.append(self)
+
+            ports = [Port("swp1", True, True), Port("swp5", True, False)]
+            status = STATUS
 
             mac_table = [
                 MacEntry("02:00:00:00:02:10", "swp5"),
@@ -294,13 +320,55 @@ class TestSwitches:
             return FakeSwitch()
 
         credentials = [_switch("leaf-02", "198.51.100.4"), _switch("leaf-03", "198.51.100.5")]
-        links, notes = switches.links_from_mac_tables([amd_host], credentials, factory)
-        assert [(link.interface, link.port, link.source) for link in links] == [
+        readout = switches.read_switches([amd_host], credentials, factory)
+        assert [(link.interface, link.port, link.source) for link in readout.links] == [
             ("bond0", "swp1", "mac-table"),
             ("ens10np0", "swp5", "mac-table"),
         ]
-        assert notes == ["switch leaf-03: MAC table not read (ConnectionError)"]
+        assert readout.ports == {
+            ("leaf-02", "swp1"): Port("swp1", True, True),
+            ("leaf-02", "swp5"): Port("swp5", True, False),
+        }
+        assert readout.status == {"leaf-02": STATUS}
+        assert readout.notes == ["switch leaf-03: MAC table not read (ConnectionError)"]
         assert len(closed) == 1
+
+    def test_port_states_and_status_failing_keep_the_mac_table(self, amd_host):
+        class FakeSwitch:
+            mac_table = [MacEntry("02:00:00:00:02:10", "swp5")]
+
+            @property
+            def ports(self):
+                raise TimeoutError("slow")
+
+            @property
+            def status(self):
+                raise KeyError("version")
+
+            def close(self):
+                pass
+
+        readout = switches.read_switches([amd_host], [_switch("leaf-02", "198.51.100.4")], lambda *a: FakeSwitch())
+        assert [link.port for link in readout.links] == ["swp5"]
+        assert (readout.ports, readout.status) == ({}, {})
+        assert readout.notes == [
+            "switch leaf-02: port states not read (TimeoutError)",
+            "switch leaf-02: status not read (KeyError)",
+        ]
+
+    @pytest.mark.parametrize(
+        ("port", "state"),
+        [
+            (None, None),
+            (Port("swp1"), None),
+            (Port("swp1", True, True), "up"),
+            (Port("swp1", True, False), "down"),
+            (Port("swp1", False, False), "admin down"),
+            (Port("swp1", False, None), "admin down"),
+        ],
+    )
+    def test_port_state(self, port, state):
+        assert switches.port_state(port) == state
 
     def test_mac_tables_place_a_nic_on_one_switch(self, amd_host):
         uplink = [MacEntry(f"02:00:00:00:77:{i:02x}", "swp1") for i in range(10)]
@@ -313,7 +381,7 @@ class TestSwitches:
             return type("FakeSwitch", (), {"mac_table": tables[ip], "close": lambda self: None})()
 
         credentials = [_switch("spine-01", "198.51.100.6"), _switch("leaf-02", "198.51.100.4")]
-        links, _ = switches.links_from_mac_tables([amd_host], credentials, factory)
+        links = switches.read_switches([amd_host], credentials, factory).links
         assert [(link.interface, link.switch, link.port) for link in links] == [("ens10np0", "leaf-02", "swp5")]
 
 

@@ -113,9 +113,9 @@ Each tool the script calls is optional: when a tool is missing, its fields stay 
 | --- | --- | --- |
 | CPU and memory | Model, vendor, sockets, cores, threads, max clock; total RAM | `lscpu`, `/proc/meminfo` |
 | GPUs (NVIDIA and AMD) | Vendor, model, VRAM, PCI address. A GPU without a working driver is still listed, with a warning | `nvidia-smi`, `amd-smi` (or `rocm-smi`), `lspci` |
-| Network interfaces | Name, MAC, IPv4 addresses, link speed, RDMA device; each classified as frontend or backend | `ip -j`, `/sys/class/net`, `/sys/class/infiniband` |
+| Network interfaces | Name, MAC, IPv4 addresses, link state (up, no carrier, admin down), link speed, RDMA device; each classified as frontend or backend | `ip -j`, `/sys/class/net`, `/sys/class/infiniband` |
 | Subnets | Each network that interfaces have addresses in, with its role | Interface addresses |
-| Switches | Switch name, management address, likely type, and the port each NIC is cabled to | `lldpctl` on the hosts; optionally switch MAC tables |
+| Switches | Switch name, management address, likely type, software version, the port each NIC is cabled to, and that port's state (up, down, admin down). With `discovery.querySwitches`: also model, serial number, and firmware version | `lldpctl` on the hosts; optionally the switches themselves |
 | Drivers and libraries | Version, or `null` if not installed: NVIDIA driver, CUDA, NCCL, cuDNN, amdgpu driver, ROCm, HIP, RCCL, OFED, rdma-core, container runtime, NVIDIA/AMD container toolkits, Fabric Manager, DCGM | Tool `--version` output, headers, `ldconfig`, `dpkg`/`rpm` |
 | BMC address | IPv4 address of the BMC | `sudo -n ipmitool lan print`, if passwordless sudo is available |
 
@@ -139,11 +139,17 @@ uv run production-test discover -c examples/production-test.yaml       # from a 
 ```
 
 When the run ends, it prints three tables:
-- **Discovered hosts**: CPU, memory, GPUs and interface counts for each host, and the hosts not reached.
-- **Switches**: each switch in the inventory, with its type, management IP, how it was found,
+- **Discovered hosts**: CPU, memory, GPUs and interface counts for each host, any frontend or
+  backend NIC whose link is down, and the hosts not reached.
+- **Switches**: each switch in the inventory, with its type, management IP, model and software
+  version (from the switch when it was queried, else the OS version its LLDP announces), how it was found,
   how many host NICs are cabled to it, which networks those NICs are on, and whether its
   credentials are set.
-- **Topology**: which switch port each host NIC is cabled to (only when links were found).
+- **Topology**: which switch port each host NIC is cabled to, with the state of both ends
+  (only when links were found). The switch port state needs `discovery.querySwitches`.
+
+A frontend or backend NIC whose link is down, or a cabled switch port that is down, is a
+review note in the inventory and makes the discover stage end in `warn`.
 
 Each run writes to `results/production-test/` (change it with `-o`):
 
@@ -151,7 +157,7 @@ Each run writes to `results/production-test/` (change it with `-o`):
 | --- | --- |
 | `discovered-inventory.yaml` | The cluster inventory to review |
 | `discovered-inventory.yaml.bak` | The previous inventory, when a new run changed it |
-| `discovery.json` | The raw probe output and parsed facts for each host |
+| `discovery.json` | The raw probe output and parsed facts for each host; for each switch, its LLDP description and the status and port states read from it |
 | `topology.dot`, `topology.mmd` | The host-to-switch cabling, as Graphviz and Mermaid (only when links were found) |
 | `production-test.log` | The full log, at DEBUG level |
 
