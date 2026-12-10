@@ -32,6 +32,7 @@ from production_test_framework.workload.mlperf_workload import (
     parse_detail_log,
     parse_scores,
     read_sample_times,
+    sut_timing,
     tokens_per_sample,
 )
 from production_test_framework.workload.workload import WorkloadResult, WorkloadStatus
@@ -316,6 +317,25 @@ def _write_sample_times(path, rows):
     path.write_text(json.dumps({"columns": columns, "rows": rows}), encoding="utf-8")
 
 
+class TestSutTiming:
+    def test_rates_span_the_first_issue_to_the_last_answer(self):
+        timing = sut_timing(
+            [
+                SampleTime(0, 10.0, 10.0, None, 30.0, 100, False),
+                SampleTime(1, 10.0, 12.0, None, 50.0, 300, False),
+                SampleTime(2, 10.0, 14.0, None, 20.0, 0, True),
+            ]
+        )
+        assert timing["result_samples_per_second"] == 3 / 40
+        assert timing["result_completed_samples_per_sec"] == 2 / 40
+        assert timing["result_tokens_per_second"] == timing["result_completed_tokens_per_second"] == 10.0
+        assert timing["result_mean_latency_ns"] == 23_333e6
+        assert timing["result_max_latency_ns"] == 40e9
+
+    def test_no_samples(self):
+        assert sut_timing([]) == {}
+
+
 class TestSampleTimes:
     def test_reads_each_sample_by_index(self, tmp_path):
         path = tmp_path / "sample_times.json"
@@ -427,6 +447,34 @@ class TestReportMlperf:
         assert "Request failed: sample 7: Server disconnected" in html
         assert "Measured power" in html
         assert "summary text" in html
+
+    def test_an_accuracy_run_shows_sut_timing_and_marks_what_was_not_timed(self, report, workload, tmp_path):
+        times = {
+            0: SampleTime(0, 0.0, 0.0, None, 40.0, 100, False),
+            1: SampleTime(1, 0.0, 0.0, None, 80.0, 300, False),
+        }
+        result = MlperfResult(tmp_path, "accuracy", {}, "", {"requests": 2}, sample_times=times)
+        report.start_test("t.py::a")
+        report_mlperf.report_mlperf_result(
+            report, workload, WorkloadResult(0.0, 60.0, result, WorkloadStatus.COMPLETED), None, False
+        )
+        html = _rendered(report)
+        assert "<td>samples per second</td><td class='num'>0.025</td>" in html
+        assert "<td>tokens per second</td><td class='num'>5.0</td>" in html
+        assert "<td>latency max</td><td class='num'>80,000</td>" in html
+        assert "<td>TTFT mean</td><td class='num'>accuracy run (not timed by LoadGen)</td><td></td>" in html
+        assert "<td>result</td><td class='num'>accuracy run (not timed by LoadGen)</td>" in html
+        assert "sample_times.json" in html
+
+    def test_a_performance_run_leaves_missing_results_as_a_dash(self, report, workload, tmp_path):
+        result = MlperfResult(tmp_path, "performance", {}, "", {"requests": 2})
+        report.start_test("t.py::a")
+        report_mlperf.report_mlperf_result(
+            report, workload, WorkloadResult(0.0, 60.0, result, WorkloadStatus.COMPLETED), None, False
+        )
+        html = _rendered(report)
+        assert "<td>TTFT mean</td><td class='num'>-</td>" in html
+        assert "not timed by LoadGen" not in html
 
     def test_a_failed_run_reports_its_output(self, report, workload):
         report.start_test("t.py::a")

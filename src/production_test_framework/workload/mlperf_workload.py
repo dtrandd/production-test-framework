@@ -18,8 +18,9 @@ messages, for the server to apply that model's own template, and the run is not 
 import hashlib
 import json
 import re
+import statistics
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, ClassVar
@@ -50,6 +51,7 @@ __all__ = [
     "parse_detail_log",
     "parse_scores",
     "read_sample_times",
+    "sut_timing",
 ]
 
 INFERENCE_REPO = "https://github.com/mlcommons/inference.git"
@@ -480,6 +482,29 @@ def read_sample_times(path: Path) -> dict[int, SampleTime]:
     return {time.index: time for time in times}
 
 
+def sut_timing(times: Iterable[SampleTime]) -> dict[str, float]:
+    """
+    LoadGen's throughput and latency results, under its detail log keys, from the SUT's own sample
+    times, for runs LoadGen does not time (accuracy mode); {} without samples.
+    """
+    times = list(times)
+    if not times:
+        return {}
+    seconds = max(time.finished for time in times) - min(time.issued for time in times)
+    if seconds <= 0:
+        return {}
+    completed = [time for time in times if not time.failed]
+    latencies = [time.seconds for time in times]
+    return {
+        "result_samples_per_second": len(times) / seconds,
+        "result_completed_samples_per_sec": len(completed) / seconds,
+        "result_tokens_per_second": sum(time.tokens for time in times) / seconds,
+        "result_completed_tokens_per_second": sum(time.tokens for time in completed) / seconds,
+        "result_mean_latency_ns": round(statistics.fmean(latencies) * 1e3) * 1e6,
+        "result_max_latency_ns": round(max(latencies) * 1e3) * 1e6,
+    }
+
+
 @dataclass
 class MlperfResult:
     """
@@ -496,6 +521,7 @@ class MlperfResult:
     accuracy: dict[str, float] = field(default_factory=dict)
     accuracy_error: str = ""
     answers: list[Answer] = field(default_factory=list)
+    sample_times: dict[int, SampleTime] = field(default_factory=dict)
 
     @property
     def requests(self) -> int:
@@ -641,11 +667,12 @@ class MlperfWorkload(HarnessWorkload):
             detail=detail,
             summary=summary_path.read_text(encoding="utf-8") if summary_path.is_file() else "",
             sut_stats=sut_stats,
+            sample_times=read_sample_times(self._run_dir / SAMPLE_TIMES),
         )
         if self._mode == "accuracy":
             outcome.accuracy, outcome.accuracy_error = self._evaluate(sut_stats.get("samples"))
             if self._benchmark.graded_answers:
-                times = read_sample_times(self._run_dir / SAMPLE_TIMES)
+                times = outcome.sample_times
                 outcome.answers = [
                     replace(answer, seconds=times[answer.sample].seconds) if answer.sample in times else answer
                     for answer in read_graded_answers(self._run_dir / self._benchmark.graded_answers)
