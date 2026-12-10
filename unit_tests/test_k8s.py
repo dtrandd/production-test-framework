@@ -14,6 +14,7 @@ import pytest
 
 from production_test_framework.config import LGTMConfig
 from production_test_framework.k8s import (
+    ContainerFailure,
     KubectlPortForwarder,
     KubernetesClient,
     LocalKubectlPortForwarder,
@@ -1662,3 +1663,143 @@ class TestLocalKubectlPortForwarder:
         )
         assert forwarder.get_local_port("grafana") == 3000
         assert forwarder.get_local_port("other") is None
+
+
+class TestKubernetesClientContainerFailures:
+    """Tests for KubernetesClient.container_failures."""
+
+    @pytest.fixture
+    def mock_ssh(self):
+        ssh = MagicMock()
+        ssh.run_kubectl = MagicMock()
+        return ssh
+
+    @pytest.fixture
+    def k8s_client(self, lgtm_config, mock_ssh):
+        return KubernetesClient(lgtm_config, ssh=mock_ssh)
+
+    @staticmethod
+    def _ago(hours):
+        return (datetime.now(UTC) - timedelta(hours=hours)).isoformat().replace("+00:00", "Z")
+
+    @classmethod
+    def _container(cls, name="app", *, restarts=0, reason=None, exit_code=None, hours_ago=None, waiting=None):
+        status = {"name": name, "restartCount": restarts, "state": {"running": {}}}
+        if waiting:
+            status["state"] = {"waiting": {"reason": waiting}}
+        if hours_ago is not None:
+            terminated = {"reason": reason, "exitCode": exit_code, "finishedAt": cls._ago(hours_ago)}
+            status["lastState"] = {"terminated": terminated}
+        return status
+
+    @staticmethod
+    def _pods(*containers, namespace="topos", pod="topos-1", init=()):
+        status = {"containerStatuses": list(containers)}
+        if init:
+            status["initContainerStatuses"] = list(init)
+        pods = {"items": [{"metadata": {"namespace": namespace, "name": pod}, "status": status}]}
+        return CommandResult(returncode=0, stdout=json.dumps(pods), stderr="")
+
+    def test_reads_every_namespace_by_default(self, k8s_client, mock_ssh):
+        mock_ssh.run_kubectl.return_value = self._pods(self._container())
+
+        failures, result = k8s_client.container_failures()
+
+        assert result.success
+        assert failures == []
+        assert mock_ssh.run_kubectl.call_args[0][0] == "get pods -A -o json"
+
+    def test_reads_one_namespace_when_given(self, k8s_client, mock_ssh):
+        mock_ssh.run_kubectl.return_value = self._pods(self._container())
+
+        k8s_client.container_failures("xpt")
+
+        assert mock_ssh.run_kubectl.call_args[0][0] == "get pods -n xpt -o json"
+
+    def test_a_new_pod_from_a_manual_restart_is_not_a_failure(self, k8s_client, mock_ssh):
+        """Deleting a pod or a rollout restart creates a pod with no restarts and no last state."""
+        mock_ssh.run_kubectl.return_value = self._pods(self._container(restarts=0))
+
+        failures, _ = k8s_client.container_failures()
+
+        assert failures == []
+
+    def test_reports_an_oom_kill_inside_the_window(self, k8s_client, mock_ssh):
+        mock_ssh.run_kubectl.return_value = self._pods(
+            self._container("ingester", restarts=1, reason="OOMKilled", exit_code=137, hours_ago=2),
+            namespace="lgtma",
+            pod="tempo-ingester-0",
+        )
+
+        failures, _ = k8s_client.container_failures(window_s=24 * 3600)
+
+        assert len(failures) == 1
+        failure = failures[0]
+        assert failure.oom_killed and not failure.crash_looping
+        assert (failure.namespace, failure.pod, failure.container) == ("lgtma", "tempo-ingester-0", "ingester")
+        assert str(failure) == "lgtma/tempo-ingester-0 [ingester]: OOMKilled, 2.0h ago, exit 137, 1 restart"
+
+    def test_ignores_a_failure_older_than_the_window(self, k8s_client, mock_ssh):
+        mock_ssh.run_kubectl.return_value = self._pods(
+            self._container(restarts=5, reason="OOMKilled", exit_code=137, hours_ago=30)
+        )
+
+        failures, _ = k8s_client.container_failures(window_s=24 * 3600)
+
+        assert failures == []
+
+    def test_reports_a_crash_with_its_exit_code_and_restarts(self, k8s_client, mock_ssh):
+        mock_ssh.run_kubectl.return_value = self._pods(
+            self._container("xpt", restarts=132, reason="Error", exit_code=2, hours_ago=1)
+        )
+
+        (failure,) = k8s_client.container_failures()[0]
+
+        assert failure.reason == "Error"
+        assert (failure.exit_code, failure.restarts) == (2, 132)
+        assert not failure.oom_killed and not failure.crash_looping
+
+    def test_reports_crash_loop_backoff_whenever_the_last_exit_was(self, k8s_client, mock_ssh):
+        mock_ssh.run_kubectl.return_value = self._pods(
+            self._container(restarts=40, reason="Error", exit_code=1, hours_ago=100, waiting="CrashLoopBackOff")
+        )
+
+        (failure,) = k8s_client.container_failures(window_s=3600)[0]
+
+        assert failure.crash_looping
+
+    @pytest.mark.parametrize(
+        ("reason", "exit_code"),
+        [("Completed", 0), ("Unknown", 255), ("Error", 0)],
+        ids=["clean exit", "lost with its node", "exit code 0"],
+    )
+    def test_exits_that_are_not_failures(self, k8s_client, mock_ssh, reason, exit_code):
+        mock_ssh.run_kubectl.return_value = self._pods(
+            self._container(restarts=1, reason=reason, exit_code=exit_code, hours_ago=1)
+        )
+
+        failures, _ = k8s_client.container_failures()
+
+        assert failures == []
+
+    def test_reports_init_containers(self, k8s_client, mock_ssh):
+        mock_ssh.run_kubectl.return_value = self._pods(
+            self._container(),
+            init=[self._container("migrate", restarts=3, waiting="CrashLoopBackOff")],
+        )
+
+        (failure,) = k8s_client.container_failures()[0]
+
+        assert failure.container == "migrate" and failure.crash_looping
+        assert str(failure) == "topos/topos-1 [migrate]: CrashLoopBackOff, 3 restarts"
+
+    def test_returns_the_kubectl_failure(self, k8s_client, mock_ssh):
+        mock_ssh.run_kubectl.return_value = CommandResult(returncode=1, stdout="", stderr="forbidden")
+
+        failures, result = k8s_client.container_failures()
+
+        assert failures == []
+        assert not result.success and result.stderr == "forbidden"
+
+    def test_container_failure_is_a_value(self):
+        assert ContainerFailure("a", "b", "c", "OOMKilled", 1) == ContainerFailure("a", "b", "c", "OOMKilled", 1)
