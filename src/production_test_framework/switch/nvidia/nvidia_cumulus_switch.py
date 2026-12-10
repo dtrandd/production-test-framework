@@ -117,6 +117,9 @@ class NvidiaCumulusSwitch(NetworkSwitch):
         )
         self._session.mount("https://", adapter)
 
+    def close(self) -> None:
+        self._session.close()
+
     @property
     def status(self) -> NetworkSwitchStatus:
         system = self._run_api_call(SYSTEM_PATH)

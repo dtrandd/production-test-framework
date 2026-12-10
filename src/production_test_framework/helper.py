@@ -15,7 +15,8 @@ import statistics
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
 import requests
@@ -193,6 +194,15 @@ def run_cancellable_command(
             continue
         except Exception as e:
             return CommandResult(returncode=-1, stdout="", stderr=str(e))
+
+
+def parallel_map[T, R](fn: Callable[[T], R], items: Iterable[T], max_workers: int) -> list[R]:
+    """*fn* of each item, in order, on *max_workers* threads; an error or Ctrl-C cancels the calls not yet started."""
+    pool = ThreadPoolExecutor(max_workers=max_workers)
+    try:
+        return list(pool.map(fn, items))
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def poll_until(

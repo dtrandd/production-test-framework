@@ -16,6 +16,7 @@ from production_test_framework.helper import (
     fitted_rise,
     get_mimir_base_url,
     is_localhost,
+    parallel_map,
     ping,
     poll_until,
     query_mimir,
@@ -216,6 +217,26 @@ class TestCheckTcpConnectivity:
             check_tcp_connectivity("localhost", 80, timeout=10.0)
 
             mock_sock.settimeout.assert_called_once_with(10.0)
+
+
+class TestParallelMap:
+    def test_results_in_order(self):
+        assert parallel_map(lambda n: n * 2, [3, 1, 2], max_workers=2) == [6, 2, 4]
+
+    def test_an_error_cancels_the_calls_not_yet_started(self):
+        release, started = threading.Event(), []
+
+        def work(n):
+            started.append(n)
+            if n == 0:
+                raise KeyboardInterrupt
+            release.wait(5)
+
+        with pytest.raises(KeyboardInterrupt):
+            parallel_map(work, range(10), max_workers=2)
+        release.set()
+        time.sleep(0.2)
+        assert len(started) <= 3  # each worker can take one more item before the cancel lands
 
 
 class TestPollUntil:

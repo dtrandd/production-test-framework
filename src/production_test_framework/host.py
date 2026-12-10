@@ -17,10 +17,11 @@ from collections.abc import Sequence
 from functools import cached_property
 from pathlib import Path
 
+from .config import LGTMConfig
 from .helper import is_localhost, run_command
-from .ssh import CommandResult
+from .ssh import CommandResult, SSHExecutor
 
-__all__ = ["SSH_OPTIONS", "Host"]
+__all__ = ["SSH_OPTIONS", "Host", "PasswordHost", "describe_ssh_failure", "is_auth_failure"]
 
 _CONNECT_OPTIONS = (
     "-o", "BatchMode=yes",
@@ -38,12 +39,14 @@ class Host:
     """A machine to run commands on: this one for a localhost address, else over ssh.
 
     *ssh_options* are extra ``-o`` settings for ssh, e.g. ``IdentityFile=...`` or
-    ``UserKnownHostsFile=...``.
+    ``UserKnownHostsFile=...``. With *share_connection* False, no command leaves a
+    ControlMaster running.
     """
 
-    def __init__(self, address: str = "localhost", ssh_options: Sequence[str] = ()):
+    def __init__(self, address: str = "localhost", ssh_options: Sequence[str] = (), share_connection: bool = True):
         self.address = address.strip() or "localhost"
         self.ssh_options = tuple(ssh_options)
+        self.share_connection = share_connection
 
     def __str__(self) -> str:
         return self.address
@@ -68,7 +71,8 @@ class Host:
         """
         if self.local:
             return list(command)
-        options = SSH_OPTIONS if shared_connection else (*_CONNECT_OPTIONS, "-o", "ControlPath=none")
+        shared = shared_connection and self.share_connection
+        options = SSH_OPTIONS if shared else (*_CONNECT_OPTIONS, "-o", "ControlPath=none")
         extra = [arg for option in self.ssh_options for arg in ("-o", option)]
         return ["ssh", *options, *extra, self.address, shlex.join(command)]
 
@@ -86,7 +90,7 @@ class Host:
         result = self.run(["true"], timeout=30)
         if result.success:
             return None
-        reason = (result.stderr or f"exit status {result.returncode}").splitlines()[-1].rstrip(".")
+        reason = describe_ssh_failure(result, self.hostname).rstrip(".")
         return (
             f"{self.address} needs passwordless SSH from this machine: "
             f"`ssh -o BatchMode=yes {self.address} true` failed ({reason}). "
@@ -135,3 +139,41 @@ class Host:
     def write_file(self, path: str, text: str) -> CommandResult:
         """Write *text* to *path*, creating its directory."""
         return self.shell('mkdir -p "$(dirname "$1")" && cat > "$1"', path, stdin_data=text)
+
+
+_AUTH_FAILURES = ("permission denied", "too many authentication failures", "authentication failed")
+
+
+def is_auth_failure(result: CommandResult) -> bool:
+    """True when ssh reached the host but it refused the credentials (not a host-key or network failure)."""
+    if result.success:
+        return False
+    text = (result.stderr or "").lower()
+    return any(failure in text for failure in _AUTH_FAILURES) and "host key verification failed" not in text
+
+
+def describe_ssh_failure(result: CommandResult, hostname: str) -> str:
+    """Why an ssh command failed, with the fix when the host key is the problem."""
+    stderr = result.stderr or ""
+    if "REMOTE HOST IDENTIFICATION HAS CHANGED" in stderr:
+        return f"host key changed; if {hostname} was reinstalled, remove the old key with `ssh-keygen -R {hostname}`"
+    if stderr.strip().endswith("Host key verification failed."):
+        return "host key not in known_hosts; add it, or allow StrictHostKeyChecking=accept-new in ssh.options"
+    return (stderr or result.stdout or f"exit status {result.returncode}").splitlines()[-1]
+
+
+class PasswordHost(Host):
+    """A host reached over paramiko with a password; an unknown host key is accepted, a changed one is not."""
+
+    def __init__(self, address: str, password: str, username: str | None = None):
+        super().__init__(address)
+        user = username or (self.address.rpartition("@")[0] or None)
+        self._executor = SSHExecutor(
+            LGTMConfig(host=self.hostname, remote_user=user or ""), password=password, check_known_hosts=True
+        )
+
+    def run(self, command: Sequence[str], timeout: int = 60, stdin_data: str | None = None) -> CommandResult:
+        return self._executor.run(shlex.join(command), timeout=timeout, stdin_data=stdin_data)
+
+    def close(self) -> None:
+        self._executor.close()

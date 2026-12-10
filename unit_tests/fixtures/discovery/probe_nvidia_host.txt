@@ -1,0 +1,146 @@
+===HOSTNAME===
+gpu-node-01.cluster.example
+===KERNEL===
+5.15.0-105-generic
+===OS_RELEASE===
+NAME="Ubuntu"
+VERSION_ID="22.04"
+PRETTY_NAME="Ubuntu 22.04.4 LTS"
+===SSH_CONNECTION===
+198.51.100.5 50022 198.51.100.21 22
+===LSCPU===
+{
+   "lscpu": [
+      {
+         "field": "Architecture:",
+         "data": "x86_64",
+         "children": [
+            {
+               "field": "CPU op-mode(s):",
+               "data": "32-bit, 64-bit"
+            }
+         ]
+      },
+      {
+         "field": "CPU(s):",
+         "data": "224"
+      },
+      {
+         "field": "Vendor ID:",
+         "data": "GenuineIntel",
+         "children": [
+            {
+               "field": "Model name:",
+               "data": "Intel(R) Xeon(R) Platinum 8480+",
+               "children": [
+                  {
+                     "field": "Thread(s) per core:",
+                     "data": "2"
+                  },
+                  {
+                     "field": "Core(s) per socket:",
+                     "data": "56"
+                  },
+                  {
+                     "field": "Socket(s):",
+                     "data": "2"
+                  },
+                  {
+                     "field": "CPU max MHz:",
+                     "data": "3800.0000"
+                  }
+               ]
+            }
+         ]
+      }
+   ]
+}
+===MEMINFO===
+MemTotal:       2113454080 kB
+===LSPCI===
+0000:18:00.0 3D controller [0302]: NVIDIA Corporation GH100 [H100 SXM5 80GB] [10de:2330] (rev a1)
+0000:2a:00.0 3D controller [0302]: NVIDIA Corporation GH100 [H100 SXM5 80GB] [10de:2330] (rev a1)
+0000:41:00.0 Ethernet controller [0200]: Mellanox Technologies MT2910 Family [ConnectX-7] [15b3:1021]
+===NVIDIA_SMI_VERSION===
+NVIDIA-SMI version  : 550.54.15
+NVML version        : 550.54
+DRIVER version      : 550.54.15
+CUDA Version        : 12.4
+===NVIDIA_PROC===
+NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  550.54.15  Release Build
+===NVIDIA_GPUS===
+0, NVIDIA H100 80GB HBM3, 81559, 00000000:18:00.0
+1, NVIDIA H100 80GB HBM3, 81559, 00000000:2A:00.0
+===AMD_SMI_VERSION===
+
+===AMD_SMI_STATIC===
+
+===ROCM_SMI===
+
+===AMDGPU_VERSION===
+
+===ROCM_VERSION===
+
+===HIP===
+
+===CUDA_JSON===
+{"cuda": {"name": "CUDA SDK", "version": "12.4.1"}}
+===NVCC===
+
+===LDCONFIG===
+	libnccl.so.2 (libc6,x86-64) => /usr/lib/x86_64-linux-gnu/libnccl.so.2
+	libcudnn.so.9 (libc6,x86-64) => /usr/lib/x86_64-linux-gnu/libcudnn.so.9
+	libibverbs.so.1 (libc6,x86-64) => /lib/x86_64-linux-gnu/libibverbs.so.1
+===NCCL_H===
+#define NCCL_MAJOR 2
+#define NCCL_MINOR 21
+#define NCCL_PATCH 5
+===CUDNN_H===
+
+===PACKAGES===
+ii libnccl2 2.21.5-1+cuda12.4
+ii libcudnn9-cuda-12 9.1.0.70-1
+un libcudnn9-dev 
+ii nvidia-container-toolkit 1.15.0-1
+ii rdma-core 2307mlnx47-1.2404066
+ii datacenter-gpu-manager 1:3.3.5
+ii nvidia-fabricmanager-550 550.54.15-1
+===OFED===
+MLNX_OFED_LINUX-24.04-0.6.6.0:
+===DOCKER===
+Docker version 26.1.3, build b72abbb
+===CONTAINERD===
+containerd containerd.io 1.6.31 e377cd56a71523140ca6ae87e30244719194a521
+===NVIDIA_CTK===
+NVIDIA Container Toolkit CLI version 1.15.0
+commit: ddeeca392c7bd8b33d0a66400b77af7a97e16cef
+===AMD_CTK===
+
+===FABRIC_MANAGER===
+Fabric Manager version is : 550.54.15
+===DCGM===
+dcgmi  version: 3.3.5
+===IP_ADDR===
+[{"ifname": "lo", "link_type": "loopback", "operstate": "UNKNOWN", "flags": ["LOOPBACK", "UP", "LOWER_UP"], "address": "00:00:00:00:00:00", "addr_info": [{"family": "inet", "local": "127.0.0.1", "prefixlen": 8}]}, {"ifindex": 1, "ifname": "eno1", "flags": ["BROADCAST", "MULTICAST", "UP", "LOWER_UP"], "mtu": 1500, "operstate": "UP", "link_type": "ether", "address": "02:00:00:00:01:01", "addr_info": [{"family": "inet", "local": "198.51.100.21", "prefixlen": 24, "scope": "global"}, {"family": "inet6", "local": "fe80::1", "prefixlen": 64, "scope": "link"}]}, {"ifindex": 1, "ifname": "eno2", "flags": ["BROADCAST", "MULTICAST"], "mtu": 1500, "operstate": "DOWN", "link_type": "ether", "address": "02:00:00:00:01:02", "addr_info": [{"family": "inet6", "local": "fe80::1", "prefixlen": 64, "scope": "link"}]}, {"ifindex": 1, "ifname": "ens1f0np0", "flags": ["BROADCAST", "MULTICAST", "UP", "LOWER_UP"], "mtu": 1500, "operstate": "UP", "link_type": "ether", "address": "02:00:00:00:01:10", "addr_info": [{"family": "inet", "local": "203.0.113.21", "prefixlen": 24, "scope": "global"}, {"family": "inet6", "local": "fe80::1", "prefixlen": 64, "scope": "link"}]}, {"ifindex": 1, "ifname": "ens2f0np0", "flags": ["NO-CARRIER", "BROADCAST", "MULTICAST", "UP"], "mtu": 1500, "operstate": "DOWN", "link_type": "ether", "address": "02:00:00:00:01:20", "addr_info": [{"family": "inet6", "local": "fe80::1", "prefixlen": 64, "scope": "link"}]}, {"ifindex": 1, "ifname": "ib0", "flags": ["BROADCAST", "MULTICAST", "UP", "LOWER_UP"], "mtu": 1500, "operstate": "UP", "link_type": "infiniband", "address": "00:00:10:49:fe:80:00:00:00:00:00:00:00:00:00:00:00:00:00:01", "addr_info": [{"family": "inet", "local": "192.0.2.21", "prefixlen": 24, "scope": "global"}, {"family": "inet6", "local": "fe80::1", "prefixlen": 64, "scope": "link"}]}, {"ifindex": 1, "ifname": "docker0", "flags": ["BROADCAST", "MULTICAST"], "mtu": 1500, "operstate": "DOWN", "link_type": "ether", "address": "02:42:00:00:00:01", "addr_info": [{"family": "inet", "local": "198.51.100.254", "prefixlen": 24, "scope": "global"}, {"family": "inet6", "local": "fe80::1", "prefixlen": 64, "scope": "link"}]}, {"ifindex": 1, "ifname": "veth1234", "flags": ["BROADCAST", "MULTICAST", "UP", "LOWER_UP"], "mtu": 1500, "operstate": "UP", "link_type": "ether", "address": "02:42:00:00:00:02", "master": "docker0", "addr_info": [{"family": "inet6", "local": "fe80::1", "prefixlen": 64, "scope": "link"}]}]
+===IP_ROUTE===
+[{"dst": "default", "gateway": "198.51.100.1", "dev": "eno1", "protocol": "static", "flags": []}, {"dst": "198.51.100.0/24", "dev": "eno1", "protocol": "kernel", "scope": "link", "prefsrc": "198.51.100.21", "flags": []}]
+===NET_SYSFS===
+docker0 - virt
+eno1 25000 phys
+eno2 -1 phys
+ens1f0np0 400000 phys
+ens2f0np0 400000 phys
+ib0 400000 phys
+lo - virt
+veth1234 10000 virt
+===RDMA===
+mlx5_0 ens1f0np0
+mlx5_1 ens2f0np0
+mlx5_2 ib0
+===LLDP===
+{"lldp": {"interface": [{"eno1": {"via": "LLDP", "rid": "1", "age": "10 days", "chassis": {"mgmt-sw-01": {"id": {"type": "mac", "value": "02:00:00:00:aa:01"}, "descr": "Cumulus Linux version 5.9.1 running on Mellanox Technologies Ltd. MSN2201", "mgmt-ip": ["198.51.100.2", "fe80::2"]}}, "port": {"id": {"type": "ifname", "value": "swp21"}, "descr": "swp21"}}}, {"ens1f0np0": {"via": "LLDP", "chassis": {"leaf-01": {"id": {"type": "mac", "value": "02:00:00:00:bb:01"}, "descr": "Arista Networks EOS version 4.32.1F running on an Arista DCS-7060X6", "mgmt-ip": "198.51.100.3"}}, "port": {"id": {"type": "mac", "value": "02:00:00:00:bb:11"}, "descr": "Ethernet1/1"}}}]}}
+===BMC===
+Set in Progress         : Set Complete
+IP Address Source       : Static Address
+IP Address              : 192.0.2.121
+Subnet Mask             : 255.255.255.0
