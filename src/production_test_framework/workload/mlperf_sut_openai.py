@@ -92,7 +92,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--user-conf", required=True)
     parser.add_argument("--output-log-dir", required=True)
     parser.add_argument("--max-concurrency", type=int, default=256, help="requests in flight at most")
-    parser.add_argument("--request-timeout", type=float, default=3600.0, help="seconds per request")
+    parser.add_argument(
+        "--request-timeout", type=float, default=3600.0, help="seconds per request, queueing in the server included"
+    )
     return parser.parse_args()
 
 

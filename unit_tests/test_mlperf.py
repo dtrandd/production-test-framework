@@ -201,6 +201,27 @@ class TestMlperfWorkload:
         assert json.loads(argv[argv.index("--generation") + 1])["max_tokens"] == 128
         assert (workload.run_dir / "benchmark_command.txt").read_text().strip() == " ".join(argv)
 
+    def test_a_request_may_take_as_long_as_the_run(self, harness, tmp_path):
+        workload = MlperfWorkload(
+            harness=harness,
+            benchmark=BENCHMARKS["gpt-oss-120b"],
+            api_server="http://localhost:8080",
+            model="Qwen/Qwen3-8B",
+            scenario="Offline",
+            mode="accuracy",
+            run_dir=tmp_path / "run",
+            timeout=57600,
+        )
+        argv = workload.build_command()
+        assert argv[argv.index("--request-timeout") + 1] == "57600"
+
+    def test_sut_options_set_their_own_request_timeout(self, harness, tmp_path):
+        workload = _workload(harness, tmp_path)
+        workload._sut_options["request_timeout"] = 600
+        argv = workload.build_command()
+        assert argv.count("--request-timeout") == 1
+        assert argv[argv.index("--request-timeout") + 1] == "600"
+
     def test_the_reference_model_gets_the_dataset_token_ids(self, workload):
         argv = workload.build_command()
         assert workload.official

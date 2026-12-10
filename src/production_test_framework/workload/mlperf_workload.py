@@ -529,8 +529,10 @@ class MlperfWorkload(HarnessWorkload):
 
     When *model* is not the benchmark's reference model, its prompts go as chat messages and the
     run is :attr:`official` no more. *sut_options* become mlperf_sut_openai.py flags by the same
-    rules as AgentX's aiperf_options. *loadgen_settings* go into the run's user.conf as
-    ``<benchmark>.<scenario>.<key> = <value>``, over the mlperf.conf LoadGen has built in.
+    rules as AgentX's aiperf_options; without a request_timeout, a request may take as long as the
+    run's *timeout*, since Offline sends more requests than the server runs at once.
+    *loadgen_settings* go into the run's user.conf as ``<benchmark>.<scenario>.<key> = <value>``,
+    over the mlperf.conf LoadGen has built in.
     """
 
     workload_name = "MLPerf"
@@ -622,7 +624,7 @@ class MlperfWorkload(HarnessWorkload):
             "--lg-model-name", self._benchmark.loadgen_name,
             "--user-conf", str(user_conf),
             "--output-log-dir", str(self._run_dir),
-            *benchmark_option_argv(self._sut_options),
+            *benchmark_option_argv({"request_timeout": self._timeout, **self._sut_options}),
         ])  # fmt: skip
 
     def parse_output(self, result: CommandResult) -> MlperfResult:
