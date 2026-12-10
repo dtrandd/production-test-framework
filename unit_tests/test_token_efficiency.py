@@ -5,7 +5,12 @@ import json
 import pytest
 
 from production_test_framework.agentx.power import GpuReading, GpuSample, PowerSummary
-from production_test_framework.reporting.token_efficiency import MEASURES, run_efficiency, token_efficiency_rows
+from production_test_framework.reporting.token_efficiency import (
+    MEASURES,
+    run_efficiency,
+    token_efficiency_rows,
+    token_efficiency_tips,
+)
 from production_test_framework.token_efficiency import (
     ALL_GROUPS,
     Answer,
@@ -137,14 +142,59 @@ class TestRunEfficiency:
         assert by_name["accuracy"] == ["%", "50.0", "100.0", "75.0"]
         assert by_name["output tokens / correct answer"] == ["tokens", "400", "50", "167"]
         assert by_name["GPU energy / correct answer"] == ["Wh", "-", "-", "-"]
+        assert by_name["output tokens, mean of a correct answer"] == ["tokens", "100", "50", "67"]
+        assert by_name["output tokens, mean of a wrong answer"] == ["tokens", "300", "-", "300"]
+        assert by_name["share of output tokens on wrong answers"] == ["%", "75.0", "0.0", "60.0"]
 
     def test_intelligence_per_watt_rows_are_scaled(self):
         power = PowerSummary(timeline=[_sample(0.0, 200.0), _sample(100.0, 200.0)], server_avg_w=500.0)
         by_name = {row[0]: row[2:] for row in token_efficiency_rows(run_efficiency(ANSWERS, power))}
         assert by_name["GPU power, mean of the run"][-1] == "200"
-        assert by_name["intelligence per watt, GPU (IPW)"][-1] == "3.75"
-        assert by_name["intelligence per joule, GPU (IPJ)"][-1] == "15.00"
-        assert by_name["intelligence per watt, server"][-1] == "1.50"
+        assert by_name["intelligence per watt, GPU (IPW)"][-1] == "3.750"
+        assert by_name["intelligence per joule, GPU (IPJ)"][-1] == "0.540"
+        assert by_name["intelligence per watt, server"][-1] == "1.500"
+
+
+class TestTips:
+    POWER = PowerSummary(timeline=[_sample(0.0, 200.0), _sample(100.0, 200.0)], server_avg_w=500.0)
+
+    def tips(self, power=POWER):
+        rows = run_efficiency(ANSWERS, power)
+        names = [measure.name for measure in MEASURES]
+        return {name: tips for name, tips in zip(names, token_efficiency_tips(rows), strict=True)}
+
+    def test_tips_are_shaped_like_the_rows(self):
+        rows = run_efficiency(ANSWERS, self.POWER)
+        assert [len(row) for row in token_efficiency_tips(rows)] == [len(row) for row in token_efficiency_rows(rows)]
+
+    def test_every_derived_value_shown_has_a_tip(self):
+        rows = run_efficiency(ANSWERS, self.POWER)
+        counted = {"answers", "correct answers"}
+        for values, tips in zip(token_efficiency_rows(rows), token_efficiency_tips(rows), strict=True):
+            for value, tip in zip(values[2:], tips[2:], strict=True):
+                assert bool(tip) == (value != "-" and values[0] not in counted), (values[0], value, tip)
+
+    def test_tips_show_the_inputs(self):
+        tips = self.tips()
+        assert tips["accuracy"][-1] == "3 correct ÷ 4 answers"
+        assert tips["output tokens, mean of a wrong answer"][-1] == (
+            "300 output tokens on wrong answers ÷ 1 wrong answer"
+        )
+        assert tips["run time / correct answer"][-1] == "100.0 s of the run ÷ 3 correct answers"
+        assert tips["intelligence per watt, GPU (IPW)"][-1] == "0.750 accuracy ÷ 0.200 kW mean GPU power of the run"
+        assert tips["intelligence per joule, GPU (IPJ)"][-1] == (
+            "0.750 accuracy ÷ 1.3889 Wh GPU energy per answer (5.6 Wh ÷ 4 answers)"
+        )
+
+    def test_a_group_tip_names_its_share_of_the_run(self):
+        assert self.tips()["run time / correct answer"][2] == (
+            "80.0 s of the run, its share of the run by output tokens ÷ 1 correct answer"
+        )
+
+    def test_no_tip_where_there_is_no_value(self):
+        tips = self.tips(power=None)
+        assert tips["GPU energy / correct answer"][2:] == ["", "", ""]
+        assert tips["output tokens, mean of a wrong answer"][3] == ""
 
 
 class TestIntelligencePerWatt:

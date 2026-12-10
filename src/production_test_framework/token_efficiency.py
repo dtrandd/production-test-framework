@@ -25,6 +25,7 @@ from .agentx.power import GpuSample
 
 __all__ = [
     "ALL_GROUPS",
+    "JOULES_PER_WH",
     "Answer",
     "TokenEfficiency",
     "gpu_energy_joules",
@@ -82,9 +83,27 @@ class TokenEfficiency:
         return self.tokens / self.correct if self.correct else None
 
     @property
+    def wrong(self) -> int:
+        return self.answers - self.correct
+
+    @property
+    def wrong_tokens(self) -> int:
+        return self.tokens - self.correct_tokens
+
+    @property
+    def mean_correct_answer_tokens(self) -> float | None:
+        """The mean length of a correct answer, in output tokens."""
+        return _per(self.correct_tokens, self.correct)
+
+    @property
+    def mean_wrong_answer_tokens(self) -> float | None:
+        """The mean length of a wrong answer, in output tokens."""
+        return _per(self.wrong_tokens, self.wrong)
+
+    @property
     def wasted_token_share(self) -> float | None:
         """The share of the group's output tokens spent on wrong answers."""
-        return (self.tokens - self.correct_tokens) / self.tokens if self.tokens else None
+        return self.wrong_tokens / self.tokens if self.tokens else None
 
     @property
     def seconds_per_correct(self) -> float | None:
@@ -97,6 +116,14 @@ class TokenEfficiency:
     @property
     def server_wh_per_correct(self) -> float | None:
         return self._per_correct(self.server_joules, JOULES_PER_WH)
+
+    @property
+    def gpu_wh_per_answer(self) -> float | None:
+        return _per(self.gpu_joules / JOULES_PER_WH if self.gpu_joules else None, self.answers)
+
+    @property
+    def server_wh_per_answer(self) -> float | None:
+        return _per(self.server_joules / JOULES_PER_WH if self.server_joules else None, self.answers)
 
     @property
     def median_seconds_to_correct(self) -> float | None:
