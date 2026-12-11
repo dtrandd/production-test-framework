@@ -138,12 +138,13 @@ def write_sessions(trace: Path, destination: Path, max_context: int, sessions: i
     """
     Write to *destination* (gzipped JSONL) the sessions of *trace* whose every call's input and
     output fit *max_context* tokens: *sessions* of them spread evenly over the trace, or all.
+    Sessions whose calls record no tokens are left out: there is nothing in them to replay.
     Each session's rows are written together, ordered by ``round_index``.
     """
     longest: dict[str, int] = {}
     for session, row in _rows(trace):
         longest[session] = max(longest.get(session, 0), _call_tokens(row))
-    fitting = [session for session, tokens in longest.items() if tokens <= max_context]
+    fitting = [session for session, tokens in longest.items() if 0 < tokens <= max_context]
     step = max(1, len(fitting) // sessions) if sessions else 1
     chosen = fitting[::step][:sessions] if sessions else fitting
     wanted = set(chosen)

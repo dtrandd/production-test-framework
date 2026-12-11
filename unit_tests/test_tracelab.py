@@ -105,6 +105,15 @@ class TestWriteSessions:
         assert {row["session_id"] for row in _read(summary.path)} == {"a"}
         assert (summary.fitting_sessions, summary.longest_call) == (1, 110)
 
+    def test_drops_sessions_that_record_no_tokens(self, tmp_path):
+        trace = _write_trace(
+            tmp_path / "t.jsonl.gz",
+            [_row("a", 0), _row("empty", 0, tokens_in=0, tokens_out=0), _row("empty", 1, tokens_in=0, tokens_out=0)],
+        )
+        summary = tracelab.write_sessions(trace, tmp_path / "s.jsonl.gz", max_context=1000)
+        assert {row["session_id"] for row in _read(summary.path)} == {"a"}
+        assert (summary.trace_sessions, summary.fitting_sessions) == (2, 1)
+
     def test_spreads_a_session_limit_over_the_trace(self, tmp_path):
         trace = _write_trace(tmp_path / "t.jsonl.gz", [_row(str(n), 0) for n in range(10)])
         summary = tracelab.write_sessions(trace, tmp_path / "s.jsonl.gz", max_context=1000, sessions=3)
