@@ -58,6 +58,18 @@ OOM_KILLED_REASON = "OOMKilled"
 # Last-exit reasons that are not a fault of the container: a clean exit, and a container
 # lost with its node (a reboot or a kubelet restart).
 NOT_FAILED_EXIT_REASONS = ("Completed", "Unknown")
+# Waiting reasons for a container that Kubernetes cannot create, start or pull the image for.
+START_FAILURE_REASONS = (
+    "CreateContainerConfigError",
+    "CreateContainerError",
+    "RunContainerError",
+    "ErrImagePull",
+    "ImagePullBackOff",
+    "InvalidImageName",
+    "ErrImageNeverPull",
+)
+# A new pod can briefly fail to pull its image or find a Secret that is still being created.
+START_FAILURE_GRACE_S = 10 * 60
 
 # Node conditions that stop a pod being scheduled or get it evicted, when True.
 NODE_PRESSURE_CONDITIONS = ("MemoryPressure", "DiskPressure", "PIDPressure", "NetworkUnavailable")
@@ -123,16 +135,19 @@ class Pod:
 
 @dataclass(frozen=True)
 class ContainerFailure:
-    """A container that is in CrashLoopBackOff, or that Kubernetes restarted in place after it died."""
+    """A container that died, is crash looping, or cannot be started."""
 
     namespace: str
     pod: str
     container: str
-    # CrashLoopBackOff, OOMKilled, or the reason of any other failed exit (usually Error).
+    # CrashLoopBackOff, one of START_FAILURE_REASONS, OOMKilled, or the reason of any other
+    # failed exit (usually Error).
     reason: str
     restarts: int
     exit_code: int | None = None
     finished_ago_s: float | None = None
+    # What Kubernetes says about a start failure, such as the Secret that is missing.
+    message: str | None = None
 
     @property
     def oom_killed(self) -> bool:
@@ -143,29 +158,42 @@ class ContainerFailure:
         """Waiting to restart after crashing again (CrashLoopBackOff)."""
         return self.reason == CRASH_LOOP_REASON
 
+    @property
+    def cannot_start(self) -> bool:
+        """Waiting because Kubernetes cannot create or start it, or pull its image."""
+        return self.reason in START_FAILURE_REASONS
+
     def __str__(self) -> str:
         detail = [f"{self.restarts} restart{'' if self.restarts == 1 else 's'}"]
         if self.exit_code is not None:
             detail.insert(0, f"exit {self.exit_code}")
         if self.finished_ago_s is not None:
             detail.insert(0, f"{_describe_age(self.finished_ago_s)} ago")
-        return f"{self.namespace}/{self.pod} [{self.container}]: {self.reason}, {', '.join(detail)}"
+        text = f"{self.namespace}/{self.pod} [{self.container}]: {self.reason}, {', '.join(detail)}"
+        return f"{text}: {self.message}" if self.message else text
 
 
 def _container_failure(
-    namespace: str, pod: str, status: dict, window_s: float, now: datetime
+    namespace: str, pod: str, status: dict, window_s: float, pod_age_s: float | None, now: datetime
 ) -> ContainerFailure | None:
     """The failure in one container status, or None when it has not failed within window_s."""
-    restarts = status.get("restartCount", 0)
-    last = (status.get("lastState") or {}).get("terminated") or {}
+    name, restarts = status["name"], status.get("restartCount", 0)
+    state = status.get("state") or {}
+    waiting = state.get("waiting") or {}
+    # A container that does not restart (restartPolicy Never) keeps its failed exit as its state.
+    last = state.get("terminated") or (status.get("lastState") or {}).get("terminated") or {}
     finished_at = last.get("finishedAt")
     ago_s = (now - datetime.fromisoformat(finished_at)).total_seconds() if finished_at else None
     exit_code = last.get("exitCode")
-    if ((status.get("state") or {}).get("waiting") or {}).get("reason") == CRASH_LOOP_REASON:
-        return ContainerFailure(namespace, pod, status["name"], CRASH_LOOP_REASON, restarts, exit_code, ago_s)
+    if waiting.get("reason") == CRASH_LOOP_REASON:
+        return ContainerFailure(namespace, pod, name, CRASH_LOOP_REASON, restarts, exit_code, ago_s)
+    if waiting.get("reason") in START_FAILURE_REASONS:
+        if pod_age_s is not None and pod_age_s < START_FAILURE_GRACE_S:
+            return None
+        return ContainerFailure(namespace, pod, name, waiting["reason"], restarts, message=waiting.get("message"))
     if ago_s is None or ago_s > window_s or exit_code == 0 or last.get("reason") in NOT_FAILED_EXIT_REASONS:
         return None
-    return ContainerFailure(namespace, pod, status["name"], last.get("reason") or "Error", restarts, exit_code, ago_s)
+    return ContainerFailure(namespace, pod, name, last.get("reason") or "Error", restarts, exit_code, ago_s)
 
 
 def _pod_field(pod: dict, path: str) -> str | None:
@@ -573,14 +601,17 @@ class KubernetesClient:
         self, namespace: str | None = None, *, window_s: float = RECENT_RESTART_WINDOW_S
     ) -> tuple[list[ContainerFailure], CommandResult]:
         """
-        Every container in CrashLoopBackOff now, or that failed within window_s, in one namespace
-        or (with none given) the whole cluster.
+        Every container that failed within window_s, or that is in CrashLoopBackOff or cannot
+        be started now, in one namespace or (with none given) the whole cluster.
 
-        Only in-place restarts are read. Kubernetes restarts a container in place only when it
-        dies; deleting a pod, a rollout restart, an upgrade or a reschedule creates a new pod
-        with no previous state, so restarting a workload by hand never shows up here. A clean
-        exit and a container lost with its node are not failures. Kubernetes keeps only each
-        container's last exit, so an earlier failure is lost once the container exits again.
+        Only a container's own exits are read. Kubernetes restarts a container in place only
+        when it dies; deleting a pod, a rollout restart, an upgrade or a reschedule creates a
+        new pod with no previous state, so restarting a workload by hand never shows up here.
+        A clean exit and a container lost with its node are not failures. Kubernetes keeps
+        only each container's last exit, so an earlier failure is lost once the container
+        exits again. A start failure counts once its pod is START_FAILURE_GRACE_S old.
+        Init containers are included, so a pod stuck initializing shows up as the init
+        container that fails.
         """
         scope = f"-n {shlex.quote(namespace)}" if namespace else "-A"
         pods, result = self._get_json(f"get pods {scope} -o json")
@@ -591,8 +622,10 @@ class KubernetesClient:
         failures = []
         for pod in pods.get("items", []):
             meta, status = pod["metadata"], pod.get("status") or {}
+            created = meta.get("creationTimestamp")
+            age_s = (now - datetime.fromisoformat(created)).total_seconds() if created else None
             for container in [*status.get("initContainerStatuses", []), *status.get("containerStatuses", [])]:
-                failure = _container_failure(meta["namespace"], meta["name"], container, window_s, now)
+                failure = _container_failure(meta["namespace"], meta["name"], container, window_s, age_s, now)
                 if failure:
                     failures.append(failure)
         return failures, result

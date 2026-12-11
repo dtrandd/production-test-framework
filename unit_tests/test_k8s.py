@@ -1683,21 +1683,38 @@ class TestKubernetesClientContainerFailures:
         return (datetime.now(UTC) - timedelta(hours=hours)).isoformat().replace("+00:00", "Z")
 
     @classmethod
-    def _container(cls, name="app", *, restarts=0, reason=None, exit_code=None, hours_ago=None, waiting=None):
+    def _container(
+        cls,
+        name="app",
+        *,
+        restarts=0,
+        reason=None,
+        exit_code=None,
+        hours_ago=None,
+        waiting=None,
+        message=None,
+        terminated_now=False,
+    ):
         status = {"name": name, "restartCount": restarts, "state": {"running": {}}}
         if waiting:
-            status["state"] = {"waiting": {"reason": waiting}}
+            status["state"] = {"waiting": {"reason": waiting, **({"message": message} if message else {})}}
         if hours_ago is not None:
             terminated = {"reason": reason, "exitCode": exit_code, "finishedAt": cls._ago(hours_ago)}
-            status["lastState"] = {"terminated": terminated}
+            if terminated_now:
+                status["state"] = {"terminated": terminated}
+            else:
+                status["lastState"] = {"terminated": terminated}
         return status
 
-    @staticmethod
-    def _pods(*containers, namespace="topos", pod="topos-1", init=()):
+    @classmethod
+    def _pods(cls, *containers, namespace="topos", pod="topos-1", init=(), pod_hours=None):
         status = {"containerStatuses": list(containers)}
         if init:
             status["initContainerStatuses"] = list(init)
-        pods = {"items": [{"metadata": {"namespace": namespace, "name": pod}, "status": status}]}
+        meta = {"namespace": namespace, "name": pod}
+        if pod_hours is not None:
+            meta["creationTimestamp"] = cls._ago(pod_hours)
+        pods = {"items": [{"metadata": meta, "status": status}]}
         return CommandResult(returncode=0, stdout=json.dumps(pods), stderr="")
 
     def test_reads_every_namespace_by_default(self, k8s_client, mock_ssh):
@@ -1792,6 +1809,73 @@ class TestKubernetesClientContainerFailures:
 
         assert failure.container == "migrate" and failure.crash_looping
         assert str(failure) == "topos/topos-1 [migrate]: CrashLoopBackOff, 3 restarts"
+
+    @pytest.mark.parametrize(
+        "reason",
+        [
+            "CreateContainerConfigError",
+            "CreateContainerError",
+            "RunContainerError",
+            "ErrImagePull",
+            "ImagePullBackOff",
+            "InvalidImageName",
+            "ErrImageNeverPull",
+        ],
+    )
+    def test_reports_a_container_that_cannot_start(self, k8s_client, mock_ssh, reason):
+        mock_ssh.run_kubectl.return_value = self._pods(self._container(waiting=reason), pod_hours=1)
+
+        (failure,) = k8s_client.container_failures()[0]
+
+        assert failure.cannot_start and not failure.crash_looping and not failure.oom_killed
+        assert failure.reason == reason
+
+    def test_a_start_failure_carries_the_kubernetes_message(self, k8s_client, mock_ssh):
+        mock_ssh.run_kubectl.return_value = self._pods(
+            self._container(waiting="CreateContainerConfigError", message='secret "auth" not found'), pod_hours=1
+        )
+
+        (failure,) = k8s_client.container_failures()[0]
+
+        assert str(failure) == 'topos/topos-1 [app]: CreateContainerConfigError, 0 restarts: secret "auth" not found'
+
+    def test_ignores_a_start_failure_in_a_new_pod(self, k8s_client, mock_ssh):
+        """A new pod can briefly fail to pull its image or find a Secret that is still being created."""
+        mock_ssh.run_kubectl.return_value = self._pods(self._container(waiting="ErrImagePull"), pod_hours=0.05)
+
+        failures, _ = k8s_client.container_failures()
+
+        assert failures == []
+
+    def test_reports_a_start_failure_in_an_init_container(self, k8s_client, mock_ssh):
+        mock_ssh.run_kubectl.return_value = self._pods(
+            self._container(waiting="PodInitializing"),
+            init=[self._container("migrate", waiting="ImagePullBackOff")],
+            pod_hours=1,
+        )
+
+        (failure,) = k8s_client.container_failures()[0]
+
+        assert failure.container == "migrate" and failure.cannot_start
+
+    def test_reports_a_failed_exit_of_a_container_that_does_not_restart(self, k8s_client, mock_ssh):
+        """With restartPolicy Never the failed exit stays the container's state (Init:Error)."""
+        mock_ssh.run_kubectl.return_value = self._pods(
+            self._container(waiting="PodInitializing"),
+            init=[self._container("migrate", reason="Error", exit_code=1, hours_ago=1, terminated_now=True)],
+        )
+
+        (failure,) = k8s_client.container_failures()[0]
+
+        assert (failure.container, failure.reason, failure.exit_code) == ("migrate", "Error", 1)
+
+    @pytest.mark.parametrize("waiting", ["ContainerCreating", "PodInitializing"])
+    def test_waiting_to_start_normally_is_not_a_failure(self, k8s_client, mock_ssh, waiting):
+        mock_ssh.run_kubectl.return_value = self._pods(self._container(waiting=waiting), pod_hours=1)
+
+        failures, _ = k8s_client.container_failures()
+
+        assert failures == []
 
     def test_returns_the_kubectl_failure(self, k8s_client, mock_ssh):
         mock_ssh.run_kubectl.return_value = CommandResult(returncode=1, stdout="", stderr="forbidden")
