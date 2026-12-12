@@ -85,13 +85,14 @@ def installed_marker(path: Path) -> Path:
     return path.with_name("installed.json")
 
 
-def is_installed(path: Path, sha256: str) -> bool:
-    """Whether *path* exists and its marker records *sha256*."""
+def is_installed(path: Path, sha256: str, **expected: Any) -> bool:
+    """Whether *path* exists and its marker records *sha256* and every value in *expected*."""
     try:
         installed = json.loads(installed_marker(path).read_text(encoding="utf-8"))
     except OSError, ValueError:
         return False
-    return installed.get("sha256") == sha256 and path.is_file()
+    wanted = {**expected, "sha256": sha256}
+    return all(installed.get(key) == value for key, value in wanted.items()) and path.is_file()
 
 
 def mark_installed(path: Path, sha256: str, **record: Any) -> None:
