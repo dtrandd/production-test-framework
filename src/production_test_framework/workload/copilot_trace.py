@@ -6,16 +6,14 @@ The GitHub Copilot coding agent trace (Azure/AzurePublicDataset, release ghcp-co
 CC BY 4.0): sampled agent-mode sessions from June 1-7 2026, one JSON record per session, with
 each model call's token counts and timing but no text.
 
-:class:`CopilotTrace` downloads one day of the release once and converts its sessions to TraceLab
-rows (see :mod:`production_test_framework.workload.tracelab`), so that
-:func:`~production_test_framework.workload.tracelab.write_sessions` picks the sessions that fit a
-server and inference-perf's ``tracelab_trace_replay`` replays them.
+:class:`CopilotTrace` downloads one day of the release once and converts its sessions to the rows
+:mod:`production_test_framework.workload.session_trace` replays, so that
+:func:`~production_test_framework.workload.session_trace.write_sessions` picks the sessions that
+fit a server and inference-perf's ``tracelab_trace_replay`` replays them.
 """
 
 import gzip
-import hashlib
 import json
-import shutil
 import tarfile
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -23,9 +21,13 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, BinaryIO
 
-import requests
-
-from production_test_framework.workload.harness import HarnessInstallError
+from production_test_framework.workload.session_trace import (
+    TraceInstallError,
+    fetch_verified,
+    installed_marker,
+    is_installed,
+    mark_installed,
+)
 
 __all__ = [
     "COPILOT_DAYS",
@@ -54,11 +56,8 @@ DEFAULT_COPILOT_DAY = "2026-06-06"
 DEFAULT_COPILOT_HOME = Path("~/.cache/copilot-trace").expanduser()
 ROWS_FILE = "tracelab_rows.jsonl.gz"
 
-DOWNLOAD_TIMEOUT = 120.0
-CHUNK = 1 << 20
 
-
-class CopilotInstallError(HarnessInstallError):
+class CopilotInstallError(TraceInstallError):
     """The day's archive could not be fetched, did not match its checksum, or could not be read."""
 
 
@@ -162,34 +161,10 @@ class CopilotTrace:
 
     @property
     def marker(self) -> Path:
-        return self.path.with_name("installed.json")
+        return installed_marker(self.path)
 
     def is_installed(self) -> bool:
-        try:
-            installed = json.loads(self.marker.read_text(encoding="utf-8"))
-        except OSError, ValueError:
-            return False
-        return installed.get("sha256") == self.sha256 and self.path.is_file()
-
-    def _fetch(self, source: Path | None, archive: Path) -> None:
-        try:
-            if source:
-                shutil.copyfile(source, archive)
-            else:
-                with requests.get(self.url, stream=True, timeout=DOWNLOAD_TIMEOUT) as response:
-                    response.raise_for_status()
-                    with archive.open("wb") as sink:
-                        for chunk in response.iter_content(CHUNK):
-                            sink.write(chunk)
-        except (OSError, requests.RequestException) as exc:
-            raise CopilotInstallError(f"could not fetch the Copilot trace from {source or self.url}: {exc}") from exc
-        with archive.open("rb") as data:
-            digest = hashlib.file_digest(data, "sha256").hexdigest()
-        if digest != self.sha256:
-            raise CopilotInstallError(
-                f"Copilot trace from {source or self.url} has SHA-256 {digest}, "
-                f"not the {self.day} archive's {self.sha256}"
-            )
+        return is_installed(self.path, self.sha256)
 
     def install(self, source: Path | None = None) -> bool:
         """
@@ -203,7 +178,9 @@ class CopilotTrace:
         archive = self.path.with_name(self.archive_name + ".partial")
         partial = self.path.with_name(self.path.name + ".partial")
         try:
-            self._fetch(source, archive)
+            fetch_verified(
+                archive, self.url, self.sha256, source, label=f"Copilot trace for {self.day}", error=CopilotInstallError
+            )
             sessions = calls = 0
             with archive.open("rb") as data, gzip.open(partial, "wt", encoding="utf-8") as out:
                 for session in _sessions(data):
@@ -215,23 +192,8 @@ class CopilotTrace:
         except (OSError, EOFError, ValueError, tarfile.TarError) as exc:
             partial.unlink(missing_ok=True)
             raise CopilotInstallError(f"could not read the Copilot trace for {self.day}: {exc}") from exc
-        except CopilotInstallError:
-            partial.unlink(missing_ok=True)
-            raise
         finally:
             archive.unlink(missing_ok=True)
         partial.replace(self.path)
-        self.marker.write_text(
-            json.dumps(
-                {
-                    "release": COPILOT_RELEASE,
-                    "day": self.day,
-                    "sha256": self.sha256,
-                    "sessions": sessions,
-                    "calls": calls,
-                }
-            )
-            + "\n",
-            encoding="utf-8",
-        )
+        mark_installed(self.path, self.sha256, release=COPILOT_RELEASE, day=self.day, sessions=sessions, calls=calls)
         return True

@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import requests
 
-from production_test_framework.workload import copilot_trace, tracelab
+from production_test_framework.workload import copilot_trace, session_trace
 
 
 def _call(timestamp, prompt, completion=10, cached=0, duration_ms=1000.0, initiator="agent"):
@@ -106,7 +106,7 @@ class TestTracelabRows:
         trace = tmp_path / "rows.jsonl.gz"
         with gzip.open(trace, "wt", encoding="utf-8") as out:
             out.writelines(json.dumps(row) + "\n" for row in rows)
-        summary = tracelab.write_sessions(trace, tmp_path / "out.jsonl.gz", max_context=1000)
+        summary = session_trace.write_sessions(trace, tmp_path / "out.jsonl.gz", max_context=1000)
         assert (summary.sessions, summary.rounds, summary.longest_call) == (1, 2, 350)
 
 
@@ -135,7 +135,7 @@ class TestCopilotTrace:
         response.__enter__.return_value = response
         response.iter_content.return_value = [data[:10], data[10:]]
         trace = _trace(tmp_path, data, monkeypatch)
-        with patch.object(copilot_trace.requests, "get", return_value=response) as get:
+        with patch.object(session_trace.requests, "get", return_value=response) as get:
             assert trace.install() is True
         assert get.call_args.args[0] == (
             "https://github.com/Azure/AzurePublicDataset/releases/download/ghcp-coding-agent-2026/date.2026-06-06.tar.gz"
@@ -153,7 +153,7 @@ class TestCopilotTrace:
 
     def test_reports_a_failed_download(self, tmp_path, monkeypatch):
         trace = _trace(tmp_path, b"archive", monkeypatch)
-        with patch.object(copilot_trace.requests, "get", side_effect=requests.ConnectionError("down")):
+        with patch.object(session_trace.requests, "get", side_effect=requests.ConnectionError("down")):
             with pytest.raises(copilot_trace.CopilotInstallError, match="could not fetch"):
                 trace.install()
 
