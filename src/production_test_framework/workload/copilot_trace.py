@@ -27,6 +27,7 @@ from production_test_framework.workload.session_trace import (
     installed_marker,
     is_installed,
     mark_installed,
+    partial_path,
 )
 
 __all__ = [
@@ -178,8 +179,8 @@ class CopilotTrace:
         if self.is_installed():
             return False
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        archive = self.path.with_name(self.archive_name + ".partial")
-        partial = self.path.with_name(self.path.name + ".partial")
+        archive = partial_path(self.path.with_name(self.archive_name))
+        partial = partial_path(self.path)
         try:
             fetch_verified(
                 archive, self.url, self.sha256, source, label=f"Copilot trace for {self.day}", error=CopilotInstallError

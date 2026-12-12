@@ -170,6 +170,22 @@ class TestCopilotTrace:
         assert (marker["sessions"], marker["skipped_sessions"]) == (1, 5)
         assert not list(trace.path.parent.glob("*.partial"))
 
+    def test_leaves_another_installs_partial_files_alone(self, tmp_path, monkeypatch):
+        data = _archive(_session("a", [_call("2026-06-06T00:00:01Z", 100)]))
+        source = tmp_path / "date.2026-06-06.tar.gz"
+        source.write_bytes(data)
+        trace = _trace(tmp_path, data, monkeypatch)
+        trace.path.parent.mkdir(parents=True)
+        others = [
+            trace.path.with_name(f"{trace.archive_name}.other.partial"),
+            trace.path.with_name(f"{trace.path.name}.other.partial"),
+        ]
+        for other in others:
+            other.write_bytes(b"in progress")
+        assert trace.install(source) is True
+        assert [other.read_bytes() for other in others] == [b"in progress", b"in progress"]
+        assert sorted(trace.path.parent.glob("*.partial")) == sorted(others)
+
     def test_downloads_the_day(self, tmp_path, monkeypatch):
         data = _archive(_session("a", [_call("2026-06-06T00:00:01Z", 100)]))
         response = MagicMock()

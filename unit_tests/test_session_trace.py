@@ -6,6 +6,8 @@
 import gzip
 import json
 
+import pytest
+
 from production_test_framework.workload import session_trace
 
 
@@ -65,3 +67,21 @@ class TestWriteSessions:
         summary = session_trace.write_sessions(trace, tmp_path / "s.jsonl.gz", max_context=1000, sessions=3)
         assert [row["session_id"] for row in _read(summary.path)] == ["0", "3", "6"]
         assert summary.sessions == 3
+
+    def test_writes_no_sessions_when_asked_for_none(self, tmp_path):
+        trace = _write_trace(tmp_path / "t.jsonl.gz", [_row(str(n), 0) for n in range(3)])
+        summary = session_trace.write_sessions(trace, tmp_path / "s.jsonl.gz", max_context=1000, sessions=0)
+        assert _read(summary.path) == []
+        assert (summary.sessions, summary.fitting_sessions) == (0, 3)
+
+    def test_rejects_a_negative_session_count(self, tmp_path):
+        trace = _write_trace(tmp_path / "t.jsonl.gz", [_row("a", 0)])
+        with pytest.raises(ValueError, match="at least 0"):
+            session_trace.write_sessions(trace, tmp_path / "s.jsonl.gz", max_context=1000, sessions=-1)
+
+
+def test_each_install_writes_its_own_partial_file(tmp_path):
+    path = tmp_path / "rows.jsonl.gz"
+    first, second = session_trace.partial_path(path), session_trace.partial_path(path)
+    assert first != second
+    assert first.parent == path.parent and first.name.startswith("rows.jsonl.gz.") and first.suffix == ".partial"
