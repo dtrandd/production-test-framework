@@ -99,6 +99,27 @@ class TestTracelabRows:
         )
         assert [row["input_tokens_total"] for row in rows] == [120]
 
+    @pytest.mark.parametrize(
+        "timestamp",
+        [
+            "2026-06-06T00:00:01.500000000Z",
+            "2026-06-06T00:00:01.5+00:00",
+            "2026-06-06T02:00:01.5+02:00",
+            "2026-06-06T00:00:01.5",
+        ],
+    )
+    def test_reads_timestamps_with_any_offset_as_utc(self, timestamp):
+        (row,) = copilot_trace.tracelab_rows(_session("s", [_call(timestamp, 100, duration_ms=500)]))
+        assert [event["timestamp"] for event in row["timing_events"]] == [
+            "2026-06-06T00:00:01Z",
+            "2026-06-06T00:00:01.500000Z",
+        ]
+
+    @pytest.mark.parametrize("session_id", [None, ""])
+    def test_rejects_a_session_without_an_id(self, session_id):
+        with pytest.raises(ValueError, match="no session_id"):
+            copilot_trace.tracelab_rows(_session(session_id, [_call("2026-06-06T00:00:01Z", 100)]))
+
     def test_rows_validate_as_tracelab_sessions(self, tmp_path):
         rows = copilot_trace.tracelab_rows(
             _session("s", [_call("2026-06-06T00:00:01Z", 100), _call("2026-06-06T00:00:05Z", 300, completion=50)])
@@ -128,6 +149,26 @@ class TestCopilotTrace:
         assert json.loads(trace.marker.read_text())["sessions"] == 1
         assert not list(trace.path.parent.glob("*.partial"))
         assert trace.install(source) is False
+
+    def test_skips_malformed_sessions(self, tmp_path, monkeypatch):
+        no_tokens = _call("2026-06-06T00:00:01Z", 100)
+        no_tokens["tokens"] = [100]
+        data = _archive(
+            _session("a", [_call("2026-06-06T00:00:01Z", 100)]),
+            _session("nan", [_call("2026-06-06T00:00:01Z", 100, duration_ms=float("nan"))]),
+            _session("no-tokens", [no_tokens]),
+            _session("bad-time", [_call("yesterday", 100)]),
+            _session(None, [_call("2026-06-06T00:00:01Z", 100)]),
+            ["not", "a", "session"],
+        )
+        source = tmp_path / "date.2026-06-06.tar.gz"
+        source.write_bytes(data)
+        trace = _trace(tmp_path, data, monkeypatch)
+        assert trace.install(source) is True
+        assert [row["session_id"] for row in _read(trace.path)] == ["a"]
+        marker = json.loads(trace.marker.read_text())
+        assert (marker["sessions"], marker["skipped_sessions"]) == (1, 5)
+        assert not list(trace.path.parent.glob("*.partial"))
 
     def test_downloads_the_day(self, tmp_path, monkeypatch):
         data = _archive(_session("a", [_call("2026-06-06T00:00:01Z", 100)]))
@@ -164,3 +205,4 @@ class TestCopilotTrace:
         with pytest.raises(copilot_trace.CopilotInstallError, match="could not read"):
             trace.install(source)
         assert not trace.path.exists()
+        assert not list(trace.path.parent.glob("*.partial"))
