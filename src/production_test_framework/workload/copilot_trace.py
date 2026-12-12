@@ -78,9 +78,11 @@ def tracelab_rows(session: dict[str, Any]) -> list[dict[str, Any]]:
     """
     *session*'s model calls as TraceLab rows, in the order they started. A call's timestamp is
     when it finished, so it starts ``duration_ms`` before. Its cached prompt tokens become the
-    prefix it shares with the previous call, at most that call's prompt; calls that record no
-    prompt are left out. Raises ValueError, TypeError or AttributeError for a malformed session,
-    including one without a ``session_id``.
+    prefix it shares with the previous call, at most that call's prompt: a replayed round reuses
+    only the previous round's prompt, not its completion. Calls that record no prompt are left
+    out. A session's calls replay as one chain; in the trace they rarely overlap. Raises
+    ValueError, TypeError or AttributeError for a malformed session, including one without a
+    ``session_id``.
     """
     session_id = session.get("session_id")
     if session_id is None or session_id == "":
