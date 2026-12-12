@@ -186,6 +186,18 @@ class TestCopilotTrace:
         assert [other.read_bytes() for other in others] == [b"in progress", b"in progress"]
         assert sorted(trace.path.parent.glob("*.partial")) == sorted(others)
 
+    def test_a_new_conversion_converts_the_day_again(self, tmp_path, monkeypatch):
+        data = _archive(_session("a", [_call("2026-06-06T00:00:01Z", 100)]))
+        source = tmp_path / "date.2026-06-06.tar.gz"
+        source.write_bytes(data)
+        trace = _trace(tmp_path, data, monkeypatch)
+        assert trace.install(source) is True
+        assert json.loads(trace.marker.read_text())["conversion"] == copilot_trace.CONVERSION
+        monkeypatch.setattr(copilot_trace, "CONVERSION", copilot_trace.CONVERSION + 1)
+        assert not trace.is_installed()
+        assert trace.install(source) is True
+        assert trace.is_installed()
+
     def test_downloads_the_day(self, tmp_path, monkeypatch):
         data = _archive(_session("a", [_call("2026-06-06T00:00:01Z", 100)]))
         response = MagicMock()

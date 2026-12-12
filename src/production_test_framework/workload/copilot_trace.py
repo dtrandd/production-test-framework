@@ -56,6 +56,8 @@ COPILOT_DAYS = {
 DEFAULT_COPILOT_DAY = "2026-06-06"
 DEFAULT_COPILOT_HOME = Path("~/.cache/copilot-trace").expanduser()
 ROWS_FILE = "tracelab_rows.jsonl.gz"
+#: Raise when tracelab_rows changes, so that rows already installed are converted again
+CONVERSION = 1
 
 
 class CopilotInstallError(TraceInstallError):
@@ -168,7 +170,7 @@ class CopilotTrace:
         return installed_marker(self.path)
 
     def is_installed(self) -> bool:
-        return is_installed(self.path, self.sha256)
+        return is_installed(self.path, self.sha256, conversion=CONVERSION)
 
     def install(self, source: Path | None = None) -> bool:
         """
@@ -208,6 +210,7 @@ class CopilotTrace:
             self.sha256,
             release=COPILOT_RELEASE,
             day=self.day,
+            conversion=CONVERSION,
             sessions=sessions,
             calls=calls,
             skipped_sessions=skipped,
