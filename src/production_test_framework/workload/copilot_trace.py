@@ -62,10 +62,9 @@ class CopilotInstallError(TraceInstallError):
 
 
 def _timestamp(value: str) -> datetime:
-    """A trace timestamp, whose nanoseconds Python cannot parse, as an aware datetime."""
-    stamp = value.strip().removesuffix("Z")
-    whole, _, fraction = stamp.partition(".")
-    return datetime.fromisoformat(f"{whole}.{(fraction + '000000')[:6]}").replace(tzinfo=UTC)
+    """A trace timestamp as a UTC datetime; one without an offset is taken as UTC."""
+    moment = datetime.fromisoformat(value.strip())
+    return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
 
 
 def _iso(moment: datetime) -> str:
@@ -77,8 +76,12 @@ def tracelab_rows(session: dict[str, Any]) -> list[dict[str, Any]]:
     *session*'s model calls as TraceLab rows, in the order they started. A call's timestamp is
     when it finished, so it starts ``duration_ms`` before. Its cached prompt tokens become the
     prefix it shares with the previous call, at most that call's prompt; calls that record no
-    prompt are left out.
+    prompt are left out. Raises ValueError, TypeError or AttributeError for a malformed session,
+    including one without a ``session_id``.
     """
+    session_id = session.get("session_id")
+    if session_id is None or session_id == "":
+        raise ValueError("session has no session_id")
     calls = []
     for turn in session.get("turns") or []:
         for call in turn.get("llm_calls") or []:
@@ -96,7 +99,7 @@ def tracelab_rows(session: dict[str, Any]) -> list[dict[str, Any]]:
         prefix = min(cached, previous, prompt)
         rows.append(
             {
-                "session_id": str(session.get("session_id")),
+                "session_id": str(session_id),
                 "round_index": index,
                 "model": call.get("model"),
                 "input_tokens_total": prompt,
@@ -169,8 +172,8 @@ class CopilotTrace:
     def install(self, source: Path | None = None) -> bool:
         """
         Copy *source*, or else download the day's archive, check its SHA-256 and convert its
-        sessions to TraceLab rows; the archive is not kept. Returns False when already installed.
-        Raises :class:`CopilotInstallError`.
+        sessions to TraceLab rows, skipping malformed ones; the archive is not kept. Returns False
+        when already installed. Raises :class:`CopilotInstallError`.
         """
         if self.is_installed():
             return False
@@ -181,19 +184,31 @@ class CopilotTrace:
             fetch_verified(
                 archive, self.url, self.sha256, source, label=f"Copilot trace for {self.day}", error=CopilotInstallError
             )
-            sessions = calls = 0
+            sessions = calls = skipped = 0
             with archive.open("rb") as data, gzip.open(partial, "wt", encoding="utf-8") as out:
                 for session in _sessions(data):
-                    rows = tracelab_rows(session)
+                    try:
+                        rows = tracelab_rows(session)
+                    except AttributeError, KeyError, OverflowError, TypeError, ValueError:
+                        skipped += 1
+                        continue
                     sessions += bool(rows)
                     calls += len(rows)
                     for row in rows:
                         out.write(json.dumps(row) + "\n")
+            partial.replace(self.path)
         except (OSError, EOFError, ValueError, tarfile.TarError) as exc:
-            partial.unlink(missing_ok=True)
             raise CopilotInstallError(f"could not read the Copilot trace for {self.day}: {exc}") from exc
         finally:
             archive.unlink(missing_ok=True)
-        partial.replace(self.path)
-        mark_installed(self.path, self.sha256, release=COPILOT_RELEASE, day=self.day, sessions=sessions, calls=calls)
+            partial.unlink(missing_ok=True)
+        mark_installed(
+            self.path,
+            self.sha256,
+            release=COPILOT_RELEASE,
+            day=self.day,
+            sessions=sessions,
+            calls=calls,
+            skipped_sessions=skipped,
+        )
         return True
