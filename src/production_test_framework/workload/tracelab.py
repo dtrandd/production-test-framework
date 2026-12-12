@@ -20,6 +20,7 @@ from production_test_framework.workload.session_trace import (
     installed_marker,
     is_installed,
     mark_installed,
+    partial_path,
     write_sessions,
 )
 
@@ -71,7 +72,7 @@ class TraceLabTrace:
         if self.is_installed():
             return False
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        partial = self.path.with_name(self.path.name + ".partial")
+        partial = partial_path(self.path)
         fetch_verified(partial, self.url, self.sha256, source, label="TraceLab trace", error=TraceLabInstallError)
         partial.replace(self.path)
         mark_installed(self.path, self.sha256, release=self.release)

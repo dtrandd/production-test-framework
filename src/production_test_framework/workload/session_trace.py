@@ -15,6 +15,7 @@ import gzip
 import hashlib
 import json
 import shutil
+import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +32,7 @@ __all__ = [
     "installed_marker",
     "is_installed",
     "mark_installed",
+    "partial_path",
     "write_sessions",
 ]
 
@@ -74,6 +76,11 @@ def fetch_verified(
         raise error(f"{label} from {origin} has SHA-256 {digest}, not the published {sha256}")
 
 
+def partial_path(path: Path) -> Path:
+    """A file beside *path*, unique to this call, to write before replacing *path* with it."""
+    return path.with_name(f"{path.name}.{uuid.uuid4().hex}.partial")
+
+
 def installed_marker(path: Path) -> Path:
     return path.with_name("installed.json")
 
@@ -89,7 +96,10 @@ def is_installed(path: Path, sha256: str) -> bool:
 
 def mark_installed(path: Path, sha256: str, **record: Any) -> None:
     """Record *path* as installed from a file with *sha256*, along with *record*."""
-    installed_marker(path).write_text(json.dumps({**record, "sha256": sha256}) + "\n", encoding="utf-8")
+    marker = installed_marker(path)
+    partial = partial_path(marker)
+    partial.write_text(json.dumps({**record, "sha256": sha256}) + "\n", encoding="utf-8")
+    partial.replace(marker)
 
 
 @dataclass
@@ -119,16 +129,21 @@ def _call_tokens(row: dict[str, Any]) -> int:
 def write_sessions(trace: Path, destination: Path, max_context: int, sessions: int | None = None) -> SessionSummary:
     """
     Write to *destination* (gzipped JSONL) the sessions of *trace* whose every call's input and
-    output fit *max_context* tokens: *sessions* of them spread evenly over the trace, or all.
+    output fit *max_context* tokens: *sessions* of them spread evenly over the trace, or all when
+    *sessions* is None.
     Sessions whose calls record no tokens are left out: there is nothing in them to replay.
     Each session's rows are written together, ordered by ``round_index``.
     """
+    if sessions is not None and sessions < 0:
+        raise ValueError(f"sessions must be None or at least 0, not {sessions}")
     longest: dict[str, int] = {}
     for session, row in _rows(trace):
         longest[session] = max(longest.get(session, 0), _call_tokens(row))
     fitting = [session for session, tokens in longest.items() if 0 < tokens <= max_context]
-    step = max(1, len(fitting) // sessions) if sessions else 1
-    chosen = fitting[::step][:sessions] if sessions else fitting
+    if sessions is None:
+        chosen = fitting
+    else:
+        chosen = fitting[:: max(1, len(fitting) // sessions)][:sessions] if sessions else []
     wanted = set(chosen)
     rows: dict[str, list[dict[str, Any]]] = {session: [] for session in chosen}
     for session, row in _rows(trace):
