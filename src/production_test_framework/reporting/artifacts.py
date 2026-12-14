@@ -12,6 +12,7 @@ import tarfile
 import time
 from dataclasses import dataclass
 from enum import StrEnum
+from fnmatch import fnmatch
 from pathlib import Path
 
 __all__ = [
@@ -38,8 +39,8 @@ class ArtifactMode(StrEnum):
 @dataclass(frozen=True)
 class Attachment:
     """
-    A file or directory to bundle, less any top-level entries of a directory named in *exclude*;
-    or, with *text*, a file of that text bundled as *path*'s name.
+    A file or directory to bundle, less the files and folders anywhere in a directory whose name
+    matches a glob in *exclude*; or, with *text*, a file of that text bundled as *path*'s name.
     """
 
     path: Path
@@ -74,7 +75,8 @@ def _members(attachment: Attachment) -> list[tuple[Path, str]]:
     found = []
     for child in sorted(path.rglob("*")):
         relative = child.relative_to(path)
-        if child.is_file() and not child.is_symlink() and relative.parts[0] not in attachment.exclude:
+        excluded = any(fnmatch(part, pattern) for part in relative.parts for pattern in attachment.exclude)
+        if child.is_file() and not child.is_symlink() and not excluded:
             found.append((child, f"{path.name}/{relative.as_posix()}"))
     return found
 

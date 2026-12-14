@@ -193,7 +193,8 @@ class Reporter:
     def attach_artifacts(self, *paths: Path | str, exclude: tuple[str, ...] = ()) -> None:
         """
         Bundle *paths*, files or directories, with the report when the run finishes (see
-        :meth:`finish`); a directory's top-level entries named in *exclude* are left out.
+        :meth:`finish`); files and folders anywhere in a directory whose name matches a glob in
+        *exclude* are left out.
         """
         for path in paths:
             attachment = Attachment(Path(path), tuple(exclude))

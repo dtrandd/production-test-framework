@@ -228,8 +228,8 @@ def report_agentx_configuration(
     The options and harness a run uses, recorded before it starts so a failed run still has them.
 
     The values of the options in *system_queried*, probed from the server rather than
-    configured, are marked as such. The run directory, less its top-level entries named in
-    *artifact_exclude*, is bundled with the report.
+    configured, are marked as such. The run directory, less the files and folders whose name
+    matches a glob in *artifact_exclude*, is bundled with the report.
     """
     reporter.attach_artifacts(workload.run_dir, exclude=tuple(artifact_exclude))
     options = workload.aiperf_options

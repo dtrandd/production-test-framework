@@ -60,6 +60,14 @@ class TestBundle:
         assert not any("/traces/" in name for name in members(bundle.data))
         assert bundle.files == 3
 
+    def test_excludes_match_names_at_any_depth(self, run_dir):
+        (run_dir / "aiperf_artifacts" / "inputs.json").write_text("{}")
+        (run_dir / "aiperf_artifacts" / "profile_export_raw.jsonl").write_text("{}")
+        bundle = bundle_artifacts([Attachment(run_dir, exclude=("inputs.json", "*_raw.jsonl"))], "b")
+        names = members(bundle.data)
+        assert not any(name.endswith(("inputs.json", "_raw.jsonl")) for name in names)
+        assert "b/run-1/aiperf_artifacts/profile_export.jsonl" in names
+
     def test_a_file_listed_twice_is_bundled_once(self, run_dir):
         command = run_dir / "benchmark_command.txt"
         bundle = bundle_artifacts([Attachment(run_dir), Attachment(command)], "b")
