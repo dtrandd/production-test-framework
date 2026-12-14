@@ -8,7 +8,10 @@ the report alone carries them, or, past :data:`EMBED_LIMIT`, written beside it.
 import base64
 import html
 import io
+import os
+import shutil
 import tarfile
+import tempfile
 import time
 from dataclasses import dataclass
 from enum import StrEnum
@@ -28,6 +31,8 @@ __all__ = [
 #: The largest bundle embedded in an HTML report, a third larger once base64-encoded; it keeps
 #: the report within Qase's and Slack's upload limits. A larger bundle is written beside it.
 EMBED_LIMIT = 16 * 1024 * 1024
+#: How much of a file is copied in memory, before spilling to disk, as it is snapshotted for the bundle.
+SPOOL_LIMIT = 8 * 1024 * 1024
 
 
 class ArtifactMode(StrEnum):
@@ -50,10 +55,11 @@ class Attachment:
 
 @dataclass(frozen=True)
 class Bundle:
-    """A built bundle: its name, its gzipped bytes, and how many files it holds."""
+    """A built bundle: its name, the temporary file holding it, its size, and how many files it holds."""
 
     name: str
-    data: bytes
+    path: Path
+    size: int
     files: int
 
 
@@ -81,43 +87,72 @@ def _members(attachment: Attachment) -> list[tuple[Path, str]]:
     return found
 
 
-def bundle_artifacts(attachments: list[Attachment], name: str) -> Bundle | None:
+def _add_file(tar: tarfile.TarFile, path: Path, arcname: str) -> bool:
+    """
+    Add *path* to *tar* as *arcname*, copied first so its member holds exactly what was read: a file
+    that changes meanwhile cannot leave a member shorter than its header says. False when it
+    cannot be read, before anything is written.
+    """
+    with tempfile.SpooledTemporaryFile(SPOOL_LIMIT) as copy:
+        try:
+            with path.open("rb") as source:
+                info = tar.gettarinfo(fileobj=source, arcname=arcname)
+                shutil.copyfileobj(source, copy)
+        except OSError:
+            return False
+        info.size = copy.tell()
+        copy.seek(0)
+        tar.addfile(info, copy)
+    return True
+
+
+def _add_text(tar: tarfile.TarFile, text: str, arcname: str) -> None:
+    data = text.encode("utf-8")
+    info = tarfile.TarInfo(arcname)
+    info.size = len(data)
+    info.mode = 0o644
+    info.mtime = int(time.time())
+    tar.addfile(info, io.BytesIO(data))
+
+
+def bundle_artifacts(attachments: list[Attachment], name: str, directory: Path) -> Bundle | None:
     """
     *attachments* as a gzipped tar under one ``name/`` folder, each directory as a folder of its
-    own name; None when they hold no file. A file listed twice, or inside a listed directory, is
-    bundled once.
+    own name, streamed to a temporary file in *directory*; None when they hold no file. A file
+    listed twice, or inside a listed directory, is bundled once; one that cannot be read is left out.
     """
-    seen: set[Path] = set()
+    handle, temporary = tempfile.mkstemp(prefix=f".{name}-", suffix=".tar.gz", dir=directory)
+    os.close(handle)
+    path = Path(temporary)
+    seen = {path.resolve()}
     names: set[str] = set()
-    buffer = io.BytesIO()
     files = 0
-    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
-        for attachment in attachments:
-            for path, arcname in _members(attachment):
-                resolved = path.resolve()
-                if attachment.text is None:
-                    if resolved in seen:
-                        continue
-                    seen.add(resolved)
-                unique, suffix = arcname, 1
-                while unique in names:
-                    suffix += 1
-                    unique = f"{arcname}.{suffix}"
-                names.add(unique)
-                try:
+    try:
+        with tarfile.open(path, mode="w:gz") as tar:
+            for attachment in attachments:
+                for source, arcname in _members(attachment):
                     if attachment.text is None:
-                        tar.add(path, arcname=f"{name}/{unique}", recursive=False)
-                    else:
-                        data = attachment.text.encode("utf-8")
-                        info = tarfile.TarInfo(f"{name}/{unique}")
-                        info.size = len(data)
-                        info.mode = 0o644
-                        info.mtime = int(time.time())
-                        tar.addfile(info, io.BytesIO(data))
-                except OSError:
-                    continue
-                files += 1
-    return Bundle(f"{name}.tar.gz", buffer.getvalue(), files) if files else None
+                        resolved = source.resolve()
+                        if resolved in seen:
+                            continue
+                        seen.add(resolved)
+                    unique, suffix = arcname, 1
+                    while unique in names:
+                        suffix += 1
+                        unique = f"{arcname}.{suffix}"
+                    if attachment.text is not None:
+                        _add_text(tar, attachment.text, f"{name}/{unique}")
+                    elif not _add_file(tar, source, f"{name}/{unique}"):
+                        continue
+                    names.add(unique)
+                    files += 1
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    if not files:
+        path.unlink()
+        return None
+    return Bundle(f"{name}.tar.gz", path, path.stat().st_size, files)
 
 
 _DOWNLOAD_SCRIPT = (
@@ -130,15 +165,18 @@ _DOWNLOAD_SCRIPT = (
 )
 
 
-def download_link_html(bundle: Bundle, embedded: bool) -> str:
-    """The masthead link that downloads *bundle*: from the page itself when *embedded*, else beside it."""
-    label = f"Download run artifacts ({bundle.files} files, {format_size(len(bundle.data))})"
+def download_link_html(bundle: Bundle, data: bytes | None = None) -> str:
+    """
+    The masthead link that downloads *bundle*: from the page itself when given its *data*, else
+    from the file of its name beside the report.
+    """
+    label = f"Download run artifacts ({bundle.files} files, {format_size(bundle.size)})"
     name = html.escape(bundle.name)
-    if not embedded:
+    if data is None:
         return f"<a class='artifacts' href='{name}' download='{name}'>{html.escape(label)}</a>"
-    data = base64.b64encode(bundle.data).decode("ascii")
+    encoded = base64.b64encode(data).decode("ascii")
     return (
         f"<a class='artifacts' id='artifacts-link' href='#' download='{name}'>{html.escape(label)}</a>"
-        f"<script type='application/octet-stream' id='artifacts-data'>{data}</script>"
+        f"<script type='application/octet-stream' id='artifacts-data'>{encoded}</script>"
         f"<script>{_DOWNLOAD_SCRIPT}</script>"
     )

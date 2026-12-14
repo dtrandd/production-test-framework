@@ -19,6 +19,7 @@ import datetime as dt
 import html
 import logging
 import re
+import tarfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from importlib.resources import files
@@ -214,24 +215,36 @@ class Reporter:
         Returns the bundle's path when it was too large to embed, else None.
         """
         oversize = None
-        if self._path is not None and self._attachments and self._artifact_mode is not ArtifactMode.NONE:
-            bundle = bundle_artifacts(self._attachments, f"{self._path.stem}-artifacts")
-            if bundle is not None:
-                embed = (
-                    self._artifact_mode is ArtifactMode.EMBED
-                    and self._format is ReportFormat.HTML
-                    and len(bundle.data) <= EMBED_LIMIT
-                )
-                if not embed:
-                    target = self._path.with_name(bundle.name)
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(bundle.data)
-                    if len(bundle.data) > EMBED_LIMIT:
-                        oversize = target.resolve()
-                self._artifacts_html = download_link_html(bundle, embedded=embed)
-                self._artifacts_md = f"[Download run artifacts]({bundle.name}) ({bundle.files} files)"
-        self.flush()
+        try:
+            if self._path is not None and self._attachments and self._artifact_mode is not ArtifactMode.NONE:
+                oversize = self._bundle_artifacts(self._path)
+        except (OSError, MemoryError, tarfile.TarError) as exc:
+            logger.warning("Could not bundle the run artifacts; the report has no download link: %s", exc)
+        finally:
+            self.flush()
         return oversize
+
+    def _bundle_artifacts(self, path: Path) -> Path | None:
+        """Bundle the attachments and set the download link; the bundle's path if too large to embed."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        bundle = bundle_artifacts(self._attachments, f"{path.stem}-artifacts", path.parent)
+        if bundle is None:
+            return None
+        target = path.with_name(bundle.name)
+        embed = (
+            self._artifact_mode is ArtifactMode.EMBED
+            and self._format is ReportFormat.HTML
+            and bundle.size <= EMBED_LIMIT
+        )
+        try:
+            data = bundle.path.read_bytes() if embed else None
+            if not embed:
+                bundle.path.replace(target)
+        finally:
+            bundle.path.unlink(missing_ok=True)
+        self._artifacts_html = download_link_html(bundle, data)
+        self._artifacts_md = f"[Download run artifacts]({bundle.name}) ({bundle.files} files)"
+        return target.resolve() if bundle.size > EMBED_LIMIT else None
 
     # -- header tables -------------------------------------------------------------------
 
