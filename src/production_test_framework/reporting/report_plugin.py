@@ -11,11 +11,12 @@ Enable it from a suite's root ``conftest.py``::
 then point a run at a file with ``--report-file``.
 """
 
+import socket
 from pathlib import Path
 
 import pytest
 
-from .artifacts import ArtifactMode
+from .artifacts import EMBED_LIMIT, ArtifactMode, format_size
 from .assets import Logo, load_logo
 from .formatting import ReportFormat
 from .report import DEFAULT_MAX_FAILURE_SNIPPETS, DEFAULT_TITLE, UNCATEGORIZED, Reporter
@@ -193,6 +194,12 @@ class ReportPlugin:
         """Bundle the attached artifacts, write the file one last time and say where it went."""
         if not self.reporter.writes_file:
             return
-        self.reporter.finish()
+        oversize = self.reporter.finish()
         writer = session.config.get_terminal_writer()
         writer.line(f"\n{self.reporter.format.upper()} report: {self.reporter.path}")
+        if oversize is not None:
+            writer.line(
+                f"Run artifacts ({format_size(oversize.stat().st_size)}) are past the "
+                f"{format_size(EMBED_LIMIT)} embed limit, so they are not in the report: "
+                f"get them on {socket.gethostname()} at {oversize}"
+            )

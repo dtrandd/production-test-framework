@@ -205,12 +205,15 @@ class Reporter:
         """Bundle *text* as a file called *name*, for output a run kept only in memory."""
         self._attachments.append(Attachment(Path(name), text=text))
 
-    def finish(self) -> None:
+    def finish(self) -> Path | None:
         """
         Bundle the attached artifacts and write the report a last time, with a link to download
         them at the top: from the HTML itself, or from a file beside the report when the bundle
         is past :data:`~.artifacts.EMBED_LIMIT`, the report is Markdown, or the mode is ``file``.
+
+        Returns the bundle's path when it was too large to embed, else None.
         """
+        oversize = None
         if self._path is not None and self._attachments and self._artifact_mode is not ArtifactMode.NONE:
             bundle = bundle_artifacts(self._attachments, f"{self._path.stem}-artifacts")
             if bundle is not None:
@@ -220,11 +223,15 @@ class Reporter:
                     and len(bundle.data) <= EMBED_LIMIT
                 )
                 if not embed:
-                    self._path.parent.mkdir(parents=True, exist_ok=True)
-                    self._path.with_name(bundle.name).write_bytes(bundle.data)
+                    target = self._path.with_name(bundle.name)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(bundle.data)
+                    if len(bundle.data) > EMBED_LIMIT:
+                        oversize = target.resolve()
                 self._artifacts_html = download_link_html(bundle, embedded=embed)
                 self._artifacts_md = f"[Download run artifacts]({bundle.name}) ({bundle.files} files)"
         self.flush()
+        return oversize
 
     # -- header tables -------------------------------------------------------------------
 

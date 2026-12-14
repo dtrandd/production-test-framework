@@ -22,6 +22,7 @@ from production_test_framework.reporting.artifacts import (
 )
 from production_test_framework.reporting.formatting import ReportFormat
 from production_test_framework.reporting.report import Reporter
+from production_test_framework.reporting.report_plugin import ReportPlugin
 from production_test_framework.reporting.workload import report_workload_result
 from production_test_framework.workload.workload import WorkloadResult, WorkloadStatus
 
@@ -143,6 +144,16 @@ class TestReporter:
         assert (tmp_path / "report-artifacts.tar.gz").is_file()
         assert "artifacts-data" not in reporter.path.read_text(encoding="utf-8")
 
+    def test_finish_returns_the_bundle_only_when_too_large_to_embed(self, tmp_path, run_dir, monkeypatch):
+        for mode in ("embed", "file"):
+            reporter = Reporter(tmp_path / f"{mode}.html", artifacts=mode)
+            reporter.attach_artifacts(run_dir)
+            assert reporter.finish() is None
+        monkeypatch.setattr("production_test_framework.reporting.report.EMBED_LIMIT", 1)
+        reporter = Reporter(tmp_path / "report.html")
+        reporter.attach_artifacts(run_dir)
+        assert reporter.finish() == (tmp_path / "report-artifacts.tar.gz").resolve()
+
     def test_none_mode_bundles_nothing(self, tmp_path, run_dir):
         reporter = Reporter(tmp_path / "report.html", artifacts=ArtifactMode.NONE)
         reporter.attach_artifacts(run_dir)
@@ -188,3 +199,29 @@ def test_a_command_workloads_output_is_bundled(tmp_path):
         "report-artifacts/Inferencex-stdout.log": b'{"ok": 1}',
         "report-artifacts/Inferencex-stderr.log": b"warn",
     }
+
+
+class TestPlugin:
+    @staticmethod
+    def finish(reporter):
+        lines = []
+        writer = SimpleNamespace(line=lines.append)
+        session = SimpleNamespace(config=SimpleNamespace(get_terminal_writer=lambda: writer))
+        ReportPlugin(reporter).pytest_sessionfinish(session)
+        return lines
+
+    def test_says_where_an_oversize_bundle_is(self, tmp_path, run_dir, monkeypatch):
+        monkeypatch.setattr("production_test_framework.reporting.report.EMBED_LIMIT", 1)
+        monkeypatch.setattr("production_test_framework.reporting.report_plugin.socket.gethostname", lambda: "vela")
+        reporter = Reporter(tmp_path / "report.html")
+        reporter.attach_artifacts(run_dir)
+        lines = self.finish(reporter)
+        bundle = (tmp_path / "report-artifacts.tar.gz").resolve()
+        assert lines[-1].endswith(f"embed limit, so they are not in the report: get them on vela at {bundle}")
+
+    def test_quiet_about_an_embedded_bundle(self, tmp_path, run_dir):
+        reporter = Reporter(tmp_path / "report.html")
+        reporter.attach_artifacts(run_dir)
+        lines = self.finish(reporter)
+        assert len(lines) == 1
+        assert lines[0].strip().startswith("HTML report:")
