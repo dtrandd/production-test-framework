@@ -21,6 +21,7 @@ from .environment import benchmark_option_rows, display_path
 from .formatting import convert_time, format_cell, format_duration, format_for_unit, format_number
 from .kv_cache import report_kv_cache
 from .power import report_power
+from .sessions import aiperf_session_latency, session_figure, session_rows
 from .workload import _token_ratio
 
 __all__ = [
@@ -47,6 +48,9 @@ AIPERF_STAT_COLUMNS = ("avg", "p50", "p90", "p95", "p99", "min", "max", "std")
 
 #: Latency families InferenceX reports in seconds; the report shows them in ms, as the other tools do.
 SECOND_LATENCIES = frozenset({"ttft", "e2el", "itl", "tpot", "full_response_itl"})
+
+#: aiperf's per-request records, beside its aggregate
+PROFILE_EXPORT_FILE = "profile_export.jsonl"
 
 LATENCY_UNITS = {
     **dict.fromkeys(SECOND_LATENCIES, "ms"),
@@ -469,11 +473,16 @@ def report_agentx_result(
         case AgentxResult() as agentx:
             reporter.note(f"{name} artifacts: {display_path(agentx.run_dir)}")
             _report_agentx_tables(reporter, name, agentx, result.runtime)
+            sessions = aiperf_session_latency(agentx.artifact_dir / PROFILE_EXPORT_FILE)
+            if sessions:
+                reporter.table(["measure", "value", "unit"], session_rows(sessions), title=f"{name} sessions", left={2})
             report_power(reporter, power)
             report_kv_cache(reporter, worker_kv_stats(agentx.artifact_dir), power.worker_roles if power else None)
             if economics is not None and agentx.scored:
                 _report_agentx_economics_tables(reporter, name, agentx.scored, economics)
             _report_agentx_figures(reporter, name, agentx)
+            if sessions and (figure := session_figure(sessions)):
+                reporter.figure(figure, title=f"{name} session latency", data_tables=(f"{name} sessions",))
             if economics is not None and agentx.scored:
                 _report_agentx_economics_figures(reporter, name, agentx.scored, economics, history, run_label)
         case str() as text:

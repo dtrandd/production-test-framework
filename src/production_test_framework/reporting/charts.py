@@ -13,6 +13,7 @@ __all__ = [
     "FILTERABLE_LINES",
     "Line",
     "latency_percentile_figure",
+    "percentile_figure",
     "scatter_figure",
     "styled_timeline_figure",
     "timeline_figure",
@@ -67,7 +68,7 @@ def _family_values(latency: dict[str, float], suffix: str) -> list[tuple[str, fl
     return found
 
 
-def _panel(name: str, description: str, values: list[tuple[str, float]]) -> str:
+def _panel(name: str, description: str, values: list[tuple[str, float]], unit: str = "ms") -> str:
     """One small multiple: a horizontal bar per percentile, on this family's own scale."""
     height = _ROW * len(values)
     largest = max(value for _, value in values) or 1.0
@@ -80,7 +81,7 @@ def _panel(name: str, description: str, values: list[tuple[str, float]]) -> str:
     for index, ((label, value), step) in enumerate(zip(values, steps, strict=True)):
         y = index * _ROW + (_ROW - _BAR) / 2
         width = max(value / largest * span, 1.0)
-        reading = f"{format_number(value)} ms"
+        reading = f"{format_number(value, ',.1f').removesuffix('.0')} {unit}"
         marks.append(
             f"<g><title>{html.escape(f'{name} {label}: {reading}')}</title>"
             f"<text class='cl' x='{_LABEL_GUTTER - 8}' y='{y + _BAR / 2}'>{html.escape(label)}</text>"
@@ -91,9 +92,10 @@ def _panel(name: str, description: str, values: list[tuple[str, float]]) -> str:
 
     return (
         "<figure class='chart'>"
-        f"<figcaption class='above'><b>{html.escape(name)}</b> — {html.escape(description)} (ms)</figcaption>"
+        f"<figcaption class='above'><b>{html.escape(name)}</b> — {html.escape(description)} "
+        f"({html.escape(unit)})</figcaption>"
         f"<svg viewBox='0 0 {_WIDTH} {height}' role='img' "
-        f"aria-label='{html.escape(f'{name} latency percentiles, milliseconds')}'>"
+        f"aria-label='{html.escape(f'{name} percentiles, {unit}')}'>"
         f"<line class='ca' x1='{_LABEL_GUTTER}' y1='0' x2='{_LABEL_GUTTER}' y2='{height}'/>"
         f"{''.join(marks)}</svg>"
         "</figure>"
@@ -108,10 +110,20 @@ def latency_percentile_figure(latency: dict[str, float]) -> str:
     magnitude, and a shared axis would flatten whichever is smaller into nothing. Every bar is
     labelled with its value so the panels are never compared by length alone.
     """
+    return percentile_figure(
+        [(name, description, "ms", _family_values(latency, suffix)) for suffix, name, description in LATENCY_FAMILIES]
+    )
+
+
+def percentile_figure(families: list[tuple[str, str, str, list[tuple[str, float]]]]) -> str:
+    """
+    Small multiples of percentile bars, one panel per ``(name, description, unit, [(label, value)])``
+    family on its own scale, or "" when no family has :data:`MIN_BARS` values.
+    """
     panels = [
-        _panel(name, description, values)
-        for suffix, name, description in LATENCY_FAMILIES
-        if len(values := _family_values(latency, suffix)) >= MIN_BARS
+        _panel(name, description, values, unit)
+        for name, description, unit, values in families
+        if len(values) >= MIN_BARS
     ]
     if not panels:
         return ""

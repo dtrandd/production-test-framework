@@ -281,6 +281,20 @@ class TestReportAgentx:
         assert "Data:" not in html[plots : plots + 200]
         assert "server_metrics_export.json missing or empty" in html
 
+    def test_reports_the_sessions_aiperf_replayed(self, report, workload, tmp_path):
+        call = {"conversation_id": "c", "credit_issued_ns": 0, "request_end_ns": 3e9}
+        records = [{"metadata": {**call, "x_correlation_id": name}} for name in ("a", "b")]
+        (tmp_path / "profile_export.jsonl").write_text("".join(json.dumps(record) + "\n" for record in records))
+        result = AgentxResult(run_dir=tmp_path, artifact_dir=tmp_path, aggregate=AGGREGATE, scored=SCORED)
+        report.start_test("t.py::a")
+        report_agentx.report_agentx_result(
+            report, workload, WorkloadResult(0.0, 60.0, result, WorkloadStatus.COMPLETED)
+        )
+        html = _rendered(report)
+        assert html.index("AgentX sessions") < html.index("AgentX session latency")
+        assert "session duration p50" in html
+        assert "Session duration" in html
+
     def test_a_failed_run_reports_its_output(self, report, workload):
         report.start_test("t.py::a")
         report_agentx.report_agentx_result(
