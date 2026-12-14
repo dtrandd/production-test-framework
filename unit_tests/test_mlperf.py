@@ -349,6 +349,10 @@ class TestReportMlperf:
         assert "yes: meta-llama/Llama-3.1-8B-Instruct is the reference model" in html
         assert "example-host" in html
 
+    def test_configuration_bundles_the_run_dir(self, report, workload):
+        report_mlperf.report_mlperf_configuration(report, workload, [])
+        assert [attachment.path for attachment in report._attachments] == [workload.run_dir]
+
     def test_configuration_says_another_model_is_not_an_mlperf_result(self, report, harness, tmp_path):
         report.start_test("t.py::a")
         report_mlperf.report_mlperf_configuration(report, _workload(harness, tmp_path, model="Qwen/Qwen3-8B"), [])

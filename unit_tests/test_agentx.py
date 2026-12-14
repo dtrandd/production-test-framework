@@ -240,6 +240,11 @@ class TestReportAgentx:
         assert workload.harness.harness_ref in html
         assert "two-gpu" in html
 
+    def test_configuration_bundles_the_run_dir_less_exclusions(self, report, workload):
+        report_agentx.report_agentx_configuration(report, workload, artifact_exclude=["traces"])
+        assert report._attachments[0].path == workload.run_dir
+        assert report._attachments[0].exclude == ("traces",)
+
     def test_configuration_marks_options_queried_from_the_server(self, report, workload):
         report.start_test("t.py::a")
         report_agentx.report_agentx_configuration(report, workload, system_queried={"concurrency"})

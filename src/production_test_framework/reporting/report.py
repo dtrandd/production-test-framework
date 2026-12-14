@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
 
+from .artifacts import EMBED_LIMIT, ArtifactMode, Attachment, bundle_artifacts, download_link_html
 from .assets import Logo
 from .formatting import (
     STATUS_CLASS,
@@ -154,6 +155,7 @@ class Reporter:
         logo: Logo | None = None,
         category_order: list[str] | None = None,
         max_failure_snippets: int = DEFAULT_MAX_FAILURE_SNIPPETS,
+        artifacts: ArtifactMode | str = ArtifactMode.EMBED,
     ):
         self._path = path
         self._format = ReportFormat(fmt)
@@ -165,6 +167,10 @@ class Reporter:
         self._sections: list[tuple[str, list[Table | _Note | _Output | _Figure]]] = []
         self._outcomes: list[_Outcome] = []
         self._header_tables: list[Table] = []
+        self._artifact_mode = ArtifactMode(artifacts)
+        self._attachments: list[Attachment] = []
+        self._artifacts_html = ""
+        self._artifacts_md = ""
 
     @property
     def writes_file(self) -> bool:
@@ -181,6 +187,43 @@ class Reporter:
     @property
     def title(self) -> str:
         return self._title
+
+    # -- run artifacts -------------------------------------------------------------------
+
+    def attach_artifacts(self, *paths: Path | str, exclude: tuple[str, ...] = ()) -> None:
+        """
+        Bundle *paths*, files or directories, with the report when the run finishes (see
+        :meth:`finish`); a directory's top-level entries named in *exclude* are left out.
+        """
+        for path in paths:
+            attachment = Attachment(Path(path), tuple(exclude))
+            if attachment not in self._attachments:
+                self._attachments.append(attachment)
+
+    def attach_text(self, name: str, text: str) -> None:
+        """Bundle *text* as a file called *name*, for output a run kept only in memory."""
+        self._attachments.append(Attachment(Path(name), text=text))
+
+    def finish(self) -> None:
+        """
+        Bundle the attached artifacts and write the report a last time, with a link to download
+        them at the top: from the HTML itself, or from a file beside the report when the bundle
+        is past :data:`~.artifacts.EMBED_LIMIT`, the report is Markdown, or the mode is ``file``.
+        """
+        if self._path is not None and self._attachments and self._artifact_mode is not ArtifactMode.NONE:
+            bundle = bundle_artifacts(self._attachments, f"{self._path.stem}-artifacts")
+            if bundle is not None:
+                embed = (
+                    self._artifact_mode is ArtifactMode.EMBED
+                    and self._format is ReportFormat.HTML
+                    and len(bundle.data) <= EMBED_LIMIT
+                )
+                if not embed:
+                    self._path.parent.mkdir(parents=True, exist_ok=True)
+                    self._path.with_name(bundle.name).write_bytes(bundle.data)
+                self._artifacts_html = download_link_html(bundle, embedded=embed)
+                self._artifacts_md = f"[Download run artifacts]({bundle.name}) ({bundle.files} files)"
+        self.flush()
 
     # -- header tables -------------------------------------------------------------------
 
@@ -470,7 +513,7 @@ class Reporter:
             f"<header class='masthead'>{logo}<div class='titles'>"
             f"<h1>{html.escape(self._title)}</h1>"
             f"<p class='meta'>{self._started:%Y-%m-%d %H:%M:%S %Z}</p>"
-            "</div></header>"
+            f"</div>{self._artifacts_html}</header>"
             f"<p class='tally'>{chips}</p>"
             f"{environment}"
             "<h2>Test results</h2>"
@@ -487,6 +530,8 @@ class Reporter:
             f"{self._started:%Y-%m-%d %H:%M:%S %Z} — " + ", ".join(label for label, _ in self._tally()),
             "",
         ]
+        if self._artifacts_md:
+            out += [self._artifacts_md, ""]
         for table in self._header_tables:
             out += [f"## {table.title}", "", render_table_markdown(table), ""]
 

@@ -222,13 +222,16 @@ def report_agentx_configuration(
     workload: AgentxWorkload,
     extra_rows: list[list[str]] | None = None,
     system_queried: Collection[str] = (),
+    artifact_exclude: Collection[str] = (),
 ) -> None:
     """
     The options and harness a run uses, recorded before it starts so a failed run still has them.
 
     The values of the options in *system_queried*, probed from the server rather than
-    configured, are marked as such.
+    configured, are marked as such. The run directory, less its top-level entries named in
+    *artifact_exclude*, is bundled with the report.
     """
+    reporter.attach_artifacts(workload.run_dir, exclude=tuple(artifact_exclude))
     options = workload.aiperf_options
     options["output_artifact_dir"] = display_path(Path(options["output_artifact_dir"]))
     rows = benchmark_option_rows(options)

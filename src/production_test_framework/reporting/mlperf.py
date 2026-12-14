@@ -41,7 +41,11 @@ def _cell(value: Any, unit: str = "") -> str:
 
 
 def report_mlperf_configuration(reporter, workload: MlperfWorkload, extra_rows: list[list[str]]) -> None:
-    """The options and harness a run uses, recorded before it starts so a failed run still has them."""
+    """
+    The options and harness a run uses, recorded before it starts so a failed run still has them;
+    the run directory is bundled with the report.
+    """
+    reporter.attach_artifacts(workload.run_dir)
     reporter.table(
         ["option", "value", "mlperf_sut_openai.py flag"],
         benchmark_option_rows(workload.sut_options),

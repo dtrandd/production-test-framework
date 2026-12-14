@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from .artifacts import ArtifactMode
 from .assets import Logo, load_logo
 from .formatting import ReportFormat
 from .report import DEFAULT_MAX_FAILURE_SNIPPETS, DEFAULT_TITLE, UNCATEGORIZED, Reporter
@@ -81,6 +82,18 @@ def pytest_addoption(parser):
             "them regardless."
         ),
     )
+    group.addoption(
+        "--report-artifacts",
+        action="store",
+        default=ArtifactMode.EMBED.value,
+        choices=[mode.value for mode in ArtifactMode],
+        help=(
+            "What the report does with the files its tests attach (run directories, server logs): "
+            "embed (default) bundles them as a .tar.gz inside the HTML, behind a download link at the "
+            "top; file writes the bundle beside the report and links to it; none leaves them out. "
+            "A bundle past 16 MB is written beside the report even with embed."
+        ),
+    )
     parser.addini(
         "report_category_markers",
         type="args",
@@ -120,6 +133,7 @@ def pytest_configure(config):
         logo=logo,
         category_order=category_markers(config),
         max_failure_snippets=config.getoption("report_max_failures"),
+        artifacts=config.getoption("report_artifacts"),
     )
     config.pluginmanager.register(ReportPlugin(config.mosaic_reporter, category_markers(config)), "mosaic-report")
 
@@ -176,9 +190,9 @@ class ReportPlugin:
         )
 
     def pytest_sessionfinish(self, session):
-        """Write the file one last time and say where it went."""
+        """Bundle the attached artifacts, write the file one last time and say where it went."""
         if not self.reporter.writes_file:
             return
-        self.reporter.flush()
+        self.reporter.finish()
         writer = session.config.get_terminal_writer()
         writer.line(f"\n{self.reporter.format.upper()} report: {self.reporter.path}")
