@@ -17,6 +17,7 @@ from production_test_framework.vllm.server import (
     VllmError,
     aggregated_workers,
     check_docker,
+    cuda_cache,
     detect_gpus,
     disaggregated_workers,
     gpu_memory,
@@ -168,6 +169,9 @@ class TestPrerequisites:
         assert hf_cache(FakeHost(), "/data/hf") == "/data/hf"
         assert hf_cache(FakeHost(local=False)) == "/home/alice/.cache/huggingface"
 
+    def test_cuda_cache(self):
+        assert cuda_cache(FakeHost(local=False)) == "/home/alice/.cache/vllm-cuda"
+
 
 def _deployment(host, workers, log_dir, **kwargs):
     return VllmDeployment(host, "acme/model", workers, f"http://{host.hostname}:8080", log_dir=log_dir, **kwargs)
@@ -204,6 +208,29 @@ class TestDeployment:
         _deployment(host, aggregated_workers(8080, 1), log_dir=tmp_path, vendor=AMD, image="rocm/vllm:rdna").start()
         (run,) = host.docker_runs()
         assert "rocm/vllm:rdna" in run and server.VLLM_IMAGES[AMD] not in run
+
+    def test_nvidia_mounts_the_hosts_cuda_cache_made_first(self, tmp_path):
+        host = FakeHost(local=False)
+        _deployment(host, aggregated_workers(8080, 1), log_dir=tmp_path).start()
+        (run,) = host.docker_runs()
+        assert f"/home/alice/.cache/vllm-cuda:{server.CONTAINER_CUDA_CACHE}" in run
+        assert f"CUDA_CACHE_MAXSIZE={server.CUDA_CACHE_MAX_BYTES}" in run
+        mkdir = host.commands.index(["mkdir", "-p", "/home/alice/.cache/vllm-cuda"])
+        assert mkdir < host.commands.index(run)
+
+    def test_amd_has_no_cuda_cache(self, tmp_path):
+        host = FakeHost()
+        _deployment(host, aggregated_workers(8080, 1), log_dir=tmp_path, vendor=AMD).start()
+        (run,) = host.docker_runs()
+        assert not any(server.CONTAINER_CUDA_CACHE in part or "CUDA_CACHE" in part for part in run)
+
+    def test_env_given_overrides_the_cuda_cache_size(self, tmp_path):
+        host = FakeHost()
+        env = {"CUDA_CACHE_MAXSIZE": 1024}
+        _deployment(host, aggregated_workers(8080, 1), log_dir=tmp_path, env=env, cuda_cache_dir="/data/cuda").start()
+        (run,) = host.docker_runs()
+        assert f"/data/cuda:{server.CONTAINER_CUDA_CACHE}" in run
+        assert run.index("CUDA_CACHE_MAXSIZE=1024") > run.index(f"CUDA_CACHE_MAXSIZE={server.CUDA_CACHE_MAX_BYTES}")
 
     def test_env_given_is_set_in_the_container(self, tmp_path):
         host = FakeHost()

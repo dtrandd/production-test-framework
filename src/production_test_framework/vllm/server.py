@@ -56,6 +56,7 @@ __all__ = [
     "check_docker",
     "check_image_fits",
     "check_model_fits",
+    "cuda_cache",
     "detect_gpus",
     "disaggregated_workers",
     "gpu_memory",
@@ -84,6 +85,12 @@ WORKER_BASE_PORTS = {"prefill": 8100, "decode": 8200}
 NIXL_SIDE_CHANNEL_BASE_PORT = 5600
 
 KV_CONNECTORS = {"nixl": "NixlConnector"}
+
+#: Where the NVIDIA driver keeps kernels it compiles for a GPU a library has no binary for, such as
+#: vLLM's FlashAttention on Blackwell; kept on the host, so only the first container compiles them.
+CONTAINER_CUDA_CACHE = "/root/.nv/ComputeCache"
+#: The driver's largest allowed CUDA_CACHE_MAXSIZE.
+CUDA_CACHE_MAX_BYTES = 4 * 1024**3
 
 ROUTER_IMAGE = "vllm/vllm-router:v0.1.17"
 #: Workers in each pool taken in turn, and no retries or circuit breaking, so a run measures the
@@ -297,6 +304,13 @@ def hf_cache(host: Host, local_hf_home: str | None = None) -> str:
     return host.getenv("HF_HOME") or f"{host.home}/.cache/huggingface"
 
 
+def cuda_cache(host: Host) -> str:
+    """The CUDA compile cache vLLM's containers mount on NVIDIA GPUs: ``~/.cache/vllm-cuda`` on *host*."""
+    if host.local:
+        return str(Path("~/.cache/vllm-cuda").expanduser())
+    return f"{host.home}/.cache/vllm-cuda"
+
+
 def check_docker(host: Host) -> None:
     """Raise :class:`VllmError` when docker does not work for this user on *host*."""
     info = host.run(docker_argv("info", "--format", "{{.ServerVersion}}"))
@@ -432,8 +446,9 @@ class VllmDeployment:
     vLLM containers on *host* serving *model* at *url*: *workers* from :func:`aggregated_workers`
     or :func:`disaggregated_workers`, the latter behind vLLM Router on *url*'s port. *args* are the
     ``vllm serve`` flags beyond model, port and tensor parallelism, as ``{flag_name: value}``; a
-    mapping goes as JSON. *env* is set in each vLLM container, over the image's own. Containers
-    are named after *name* and their logs saved to *log_dir*.
+    mapping goes as JSON. *env* is set in each vLLM container, over the image's own. On NVIDIA
+    GPUs the containers share *cuda_cache_dir* (default :func:`cuda_cache`) on the host for the
+    kernels the driver compiles. Containers are named after *name* and their logs saved to *log_dir*.
 
     :meth:`start` starts them and waits until *url* answers; :meth:`stop` removes them. Used as
     a context manager it does both, removing what it started if the start fails.
@@ -455,6 +470,7 @@ class VllmDeployment:
         router_image: str = ROUTER_IMAGE,
         cache: str | None = None,
         hf_token: str | None = None,
+        cuda_cache_dir: str | None = None,
         name: str = "vllm",
         startup_timeout: float = STARTUP_TIMEOUT,
     ) -> None:
@@ -470,6 +486,7 @@ class VllmDeployment:
         self.env = env or {}
         self.router_image = router_image
         self.cache = cache or hf_cache(host)
+        self.cuda_cache_dir = cuda_cache_dir or cuda_cache(host)
         self.hf_token = hf_token
         self.name = name
         self.startup_timeout = startup_timeout
@@ -504,6 +521,7 @@ class VllmDeployment:
             "--network", "host",
             "--volume", f"{self.cache}:/root/.cache/huggingface",
             *(["--env", "HF_TOKEN"] if self.hf_token else []),
+            *self._cuda_cache_flags(),
             *(flag for key, value in self.env.items() for flag in ("--env", f"{key}={value}")),
         ]  # fmt: skip
         for worker in self.workers:
@@ -544,6 +562,16 @@ class VllmDeployment:
             flags = ["--network", "host", "--ulimit", f"nofile={ROUTER_OPEN_FILES}:{ROUTER_OPEN_FILES}"]
             self._run_container(router, flags, self.router_image, command)
             self._wait_until_serving(router, self.url)
+
+    def _cuda_cache_flags(self) -> list[str]:
+        """The ``docker run`` flags that mount the host's CUDA compile cache, made first so the host user owns it."""
+        if self.vendor != NVIDIA:
+            return []
+        self.host.run(["mkdir", "-p", self.cuda_cache_dir])
+        return [
+            "--volume", f"{self.cuda_cache_dir}:{CONTAINER_CUDA_CACHE}",
+            "--env", f"CUDA_CACHE_MAXSIZE={CUDA_CACHE_MAX_BYTES}",
+        ]  # fmt: skip
 
     def worker_logs(self) -> list[str]:
         """Each vLLM server's log so far, in the order of *workers*."""
