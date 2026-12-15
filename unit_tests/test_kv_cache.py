@@ -38,10 +38,19 @@ DISAGG = {
     "vllm:nixl_bytes_transferred": {"series": [_series(PREFILL, count=0), _series(DECODE, count=30, sum=9.0e10)]},
     "vllm:nixl_xfer_time_seconds": {"series": [_series(PREFILL, count=0), _series(DECODE, count=30, sum=4.5)]},
     "vllm:nixl_num_failed_transfers": {"series": [_series(PREFILL, total=0.0), _series(DECODE, total=1.0)]},
-    "vllm:prefix_cache_hits": {"series": [_series(PREFILL, total=250.0), _series(DECODE, total=0.0)]},
-    "vllm:prefix_cache_queries": {"series": [_series(PREFILL, total=1000.0), _series(DECODE, total=1000.0)]},
-    "vllm:external_prefix_cache_hits": {"series": [_series(DECODE, total=900.0)]},
-    "vllm:external_prefix_cache_queries": {"series": [_series(DECODE, total=1000.0)]},
+    "vllm:prompt_tokens_by_source": {
+        "series": [
+            {**_series(url, total=total), "labels": {"engine": "0", "source": source}}
+            for url, source, total in (
+                (PREFILL, "local_cache_hit", 250.0),
+                (PREFILL, "local_compute", 750.0),
+                (PREFILL, "external_kv_transfer", 0.0),
+                (DECODE, "external_kv_transfer", 900.0),
+                (DECODE, "local_cache_hit", 99.0),
+                (DECODE, "local_compute", 1.0),
+            )
+        ]
+    },
     "vllm:num_preemptions": {"series": [_series(PREFILL, total=0.0), _series(DECODE, total=3.0)]},
 }
 
@@ -49,9 +58,15 @@ DISAGG = {
 class TestWorkerKvStats:
     def test_reads_usage_and_transfers_by_endpoint(self, tmp_path):
         prefill, decode = worker_kv_stats(_export(tmp_path, DISAGG))
-        assert prefill == WorkerKvStats("node:8100", 20.0, 70.0, 75.0, prefix_hits=250.0, prefix_queries=1000.0)
-        assert (prefill.prefix_hit_pct, prefill.external_hit_pct) == (25.0, None)
-        assert (decode.prefix_hit_pct, decode.external_hit_pct, decode.preemptions) == (0.0, 90.0, 3)
+        assert prefill == WorkerKvStats("node:8100", 20.0, 70.0, 75.0, cached_tokens=250.0, computed_tokens=750.0)
+        assert (prefill.cached_pct, prefill.transferred_pct, prefill.computed_pct) == (25.0, 0.0, 75.0)
+        assert (decode.cached_pct, decode.transferred_pct, decode.computed_pct, decode.preemptions) == (
+            9.9,
+            90.0,
+            0.1,
+            3,
+        )
+        assert WorkerKvStats("node:8100").cached_pct is None
         assert (decode.endpoint, decode.transfers, decode.bytes_transferred, decode.failed_transfers) == (
             "node:8200",
             30,
@@ -78,8 +93,8 @@ class TestWorkerKvStats:
 class TestKvCacheReport:
     def test_usage_rows_are_percent_to_one_decimal(self, tmp_path):
         assert kv_cache_usage_rows(worker_kv_stats(_export(tmp_path, DISAGG))) == [
-            ["node:8100", "20.0", "70.0", "75.0", "25.0", "-", "0"],
-            ["node:8200", "30.0", "83.0", "99.9", "0.0", "90.0", "3"],
+            ["node:8100", "20.0", "70.0", "75.0", "25.0", "0.0", "75.0", "0"],
+            ["node:8200", "30.0", "83.0", "99.9", "9.9", "90.0", "0.1", "3"],
         ]
 
     def test_transfer_rows_skip_workers_that_moved_nothing(self, tmp_path):

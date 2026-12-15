@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
 # Copyright (c) 2026 Delos Data, Inc.
 """
-Each vLLM worker's KV cache usage, prefix cache hits, preemptions and NIXL KV cache transfers,
-from the server metrics aiperf scraped during the profiling phase.
+Each vLLM worker's KV cache usage, where its prompt tokens came from, its preemptions and its NIXL
+KV cache transfers, from the server metrics aiperf scraped during the profiling phase.
 """
 
 import json
@@ -23,20 +23,19 @@ KV_CACHE_USAGE = "vllm:kv_cache_usage_perc"
 NIXL_BYTES = "vllm:nixl_bytes_transferred"
 NIXL_SECONDS = "vllm:nixl_xfer_time_seconds"
 NIXL_FAILED = "vllm:nixl_num_failed_transfers"
-PREFIX_HITS = "vllm:prefix_cache_hits"
-PREFIX_QUERIES = "vllm:prefix_cache_queries"
-EXTERNAL_HITS = "vllm:external_prefix_cache_hits"
-EXTERNAL_QUERIES = "vllm:external_prefix_cache_queries"
+PROMPT_TOKENS_BY_SOURCE = "vllm:prompt_tokens_by_source"
 PREEMPTIONS = "vllm:num_preemptions"
+#: prompt_tokens_by_source's sources: found in the worker's prefix cache, pulled over its KV connector, or prefilled
+CACHE_HIT, KV_TRANSFER, COMPUTED = "local_cache_hit", "external_kv_transfer", "local_compute"
 
 
 @dataclass(frozen=True)
 class WorkerKvStats:
     """
     One worker, named by its metrics endpoint's ``host:port``: the % of its KV cache pool in use;
-    the prompt tokens it looked up in its own prefix cache and found, and in the KV connector's
-    (external); the requests it preempted for lack of KV cache; and the NIXL transfers it made,
-    which vLLM counts on the side that pulls the KV cache (decode).
+    its prompt tokens by where their KV cache came from; the requests it preempted for lack of KV
+    cache; and the NIXL transfers it made, which vLLM counts on the side that pulls the KV cache
+    (decode).
     """
 
     endpoint: str
@@ -47,19 +46,27 @@ class WorkerKvStats:
     bytes_transferred: float = 0.0
     transfer_seconds: float = 0.0
     failed_transfers: int = 0
-    prefix_hits: float = 0.0
-    prefix_queries: float = 0.0
-    external_hits: float = 0.0
-    external_queries: float = 0.0
+    cached_tokens: float = 0.0
+    transferred_tokens: float = 0.0
+    computed_tokens: float = 0.0
     preemptions: int = 0
 
-    @property
-    def prefix_hit_pct(self) -> float | None:
-        return 100 * self.prefix_hits / self.prefix_queries if self.prefix_queries > 0 else None
+    def _share(self, tokens: float) -> float | None:
+        total = self.cached_tokens + self.transferred_tokens + self.computed_tokens
+        return 100 * tokens / total if total > 0 else None
 
     @property
-    def external_hit_pct(self) -> float | None:
-        return 100 * self.external_hits / self.external_queries if self.external_queries > 0 else None
+    def cached_pct(self) -> float | None:
+        """% of its prompt tokens found in its prefix cache; None when it counted none."""
+        return self._share(self.cached_tokens)
+
+    @property
+    def transferred_pct(self) -> float | None:
+        return self._share(self.transferred_tokens)
+
+    @property
+    def computed_pct(self) -> float | None:
+        return self._share(self.computed_tokens)
 
     @property
     def transfer_rate(self) -> float | None:
@@ -73,6 +80,19 @@ def _by_endpoint(metric: dict[str, Any] | None) -> dict[str, list[dict[str, Any]
         endpoint = urlsplit(series.get("endpoint_url") or "").netloc
         if endpoint:
             found.setdefault(endpoint, []).append(series.get("stats") or {})
+    return found
+
+
+def _by_source(metric: dict[str, Any] | None) -> dict[tuple[str, str], float]:
+    """Each endpoint's total per ``source`` label, summed across its engines."""
+    found: dict[tuple[str, str], float] = {}
+    for series in (metric or {}).get("series") or []:
+        endpoint = urlsplit(series.get("endpoint_url") or "").netloc
+        source = (series.get("labels") or {}).get("source")
+        if endpoint and source:
+            found[endpoint, source] = found.get((endpoint, source), 0.0) + float(
+                (series.get("stats") or {}).get("total") or 0
+            )
     return found
 
 
@@ -99,10 +119,8 @@ def worker_kv_stats(artifact_dir: Path) -> list[WorkerKvStats]:
     usage, sent, seconds, failed = (
         _by_endpoint(metrics.get(name)) for name in (KV_CACHE_USAGE, NIXL_BYTES, NIXL_SECONDS, NIXL_FAILED)
     )
-    hits, queries, external_hits, external_queries, preemptions = (
-        _by_endpoint(metrics.get(name))
-        for name in (PREFIX_HITS, PREFIX_QUERIES, EXTERNAL_HITS, EXTERNAL_QUERIES, PREEMPTIONS)
-    )
+    sources = _by_source(metrics.get(PROMPT_TOKENS_BY_SOURCE))
+    preemptions = _by_endpoint(metrics.get(PREEMPTIONS))
     return [
         WorkerKvStats(
             endpoint=endpoint,
@@ -113,10 +131,9 @@ def worker_kv_stats(artifact_dir: Path) -> list[WorkerKvStats]:
             bytes_transferred=_total(sent.get(endpoint, []), "sum"),
             transfer_seconds=_total(seconds.get(endpoint, []), "sum"),
             failed_transfers=int(_total(failed.get(endpoint, []), "total")),
-            prefix_hits=_total(hits.get(endpoint, []), "total"),
-            prefix_queries=_total(queries.get(endpoint, []), "total"),
-            external_hits=_total(external_hits.get(endpoint, []), "total"),
-            external_queries=_total(external_queries.get(endpoint, []), "total"),
+            cached_tokens=sources.get((endpoint, CACHE_HIT), 0.0),
+            transferred_tokens=sources.get((endpoint, KV_TRANSFER), 0.0),
+            computed_tokens=sources.get((endpoint, COMPUTED), 0.0),
             preemptions=int(_total(preemptions.get(endpoint, []), "total")),
         )
         for endpoint in sorted(usage.keys() | sent.keys())

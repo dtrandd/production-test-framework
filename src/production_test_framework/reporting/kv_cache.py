@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
 # Copyright (c) 2026 Delos Data, Inc.
 """
-Report each vLLM worker's KV cache usage, prefix cache hits and preemptions, and NIXL KV cache
-transfers during a run.
+Report each vLLM worker's KV cache usage, where its prompt tokens came from and its preemptions,
+and NIXL KV cache transfers during a run.
 """
 
 from collections.abc import Mapping, Sequence
@@ -13,9 +13,9 @@ __all__ = ["kv_cache_usage_rows", "kv_transfer_rows", "report_kv_cache"]
 
 USAGE_TITLE = "vLLM KV cache usage"
 USAGE_CAPTION = (
-    "Prefix hit % is the share of the prompt tokens a worker looked up in its own prefix cache that it "
-    "found there; connector hit % the same for its KV connector (NIXL on a decode worker). A preemption "
-    "evicts a running request's KV cache for lack of room, so it is recomputed."
+    "Each worker's prompt tokens, by where their KV cache came from: its own prefix cache (cached), a "
+    "prefill worker over NIXL (transferred), or its own prefill (computed). A preemption evicts a "
+    "running request's KV cache for lack of room, so it is recomputed."
 )
 TRANSFER_TITLE = "KV cache transfers (NIXL)"
 
@@ -38,7 +38,7 @@ def _name(endpoint: str, roles: Mapping[str, str]) -> list[str]:
 def kv_cache_usage_rows(stats: Sequence[WorkerKvStats], roles: Mapping[str, str] | None = None) -> list[list[str]]:
     """
     ``([role,] worker, mean, p90, max)`` % of each worker's KV cache pool in use, then its prefix
-    and connector hit %, and its preemptions.
+    tokens cached, transferred and computed %, and its preemptions.
     """
     return [
         [
@@ -46,8 +46,9 @@ def kv_cache_usage_rows(stats: Sequence[WorkerKvStats], roles: Mapping[str, str]
             _pct(worker.usage_avg_pct),
             _pct(worker.usage_p90_pct),
             _pct(worker.usage_max_pct),
-            _pct(worker.prefix_hit_pct),
-            _pct(worker.external_hit_pct),
+            _pct(worker.cached_pct),
+            _pct(worker.transferred_pct),
+            _pct(worker.computed_pct),
             str(worker.preemptions),
         ]
         for worker in stats
@@ -95,7 +96,7 @@ def report_kv_cache(reporter, stats: Sequence[WorkerKvStats], roles: Mapping[str
     worker = ["role", "worker"] if roles else ["worker"]
     if usage := kv_cache_usage_rows(stats, roles):
         reporter.table(
-            [*worker, "mean %", "p90 %", "max %", "prefix hit %", "connector hit %", "preemptions"],
+            [*worker, "mean %", "p90 %", "max %", "cached %", "transferred %", "computed %", "preemptions"],
             usage,
             title=USAGE_TITLE,
         )
