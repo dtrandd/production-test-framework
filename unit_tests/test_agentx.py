@@ -20,6 +20,7 @@ from production_test_framework.workload.agentx_workload import (
     AgentxResult,
     AgentxWorkload,
     find_artifacts,
+    plot_errors,
 )
 from production_test_framework.workload.workload import WorkloadResult, WorkloadStatus
 
@@ -196,6 +197,26 @@ class TestAgentxWorkload:
     def test_artifacts_found_one_level_down(self, tmp_path):
         _write_aggregate(tmp_path / "artifacts" / "run-1")
         assert find_artifacts(tmp_path / "artifacts") == tmp_path / "artifacts" / "run-1"
+
+
+class TestPlotErrors:
+    def test_keeps_only_the_error_lines(self, tmp_path):
+        log = tmp_path / "aiperf_plot.log"
+        log.write_text(
+            "08:14:18 - plot_controller - INFO - Generating single-run plots\n"
+            "08:14:18 - SingleRunPNGExporter - ERROR - Failed to generate ttft_over_time: browser closed\n"
+            "08:14:19 - SingleRunPNGExporter - WARNING - Skipping plot 'timeslices_ttft'\n",
+            encoding="utf-8",
+        )
+        assert plot_errors(log) == "Failed to generate ttft_over_time: browser closed"
+
+    def test_cuts_long_lines(self, tmp_path):
+        log = tmp_path / "aiperf_plot.log"
+        log.write_text("x - ERROR - " + "a" * 300, encoding="utf-8")
+        assert plot_errors(log, width=10) == "a" * 10
+
+    def test_is_empty_without_a_log(self, tmp_path):
+        assert plot_errors(tmp_path / "missing.log") == ""
 
 
 class TestAgentxResult:
