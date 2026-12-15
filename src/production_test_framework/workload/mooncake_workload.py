@@ -10,7 +10,8 @@ They hold no text and no sessions.
 :class:`MooncakeTrace` fetches one trace once, at a pinned commit, and checks its SHA-256.
 :class:`MooncakeWorkload` replays it at its recorded timestamps with aiperf's ``mooncake_trace``
 loader, which synthesizes prompts that share prefixes as the hash ids say, and scores the run as
-AgentX's. :func:`trace_window` counts what a window of it replays on a server.
+AgentX's. :func:`trace_window` counts what a window of it replays on a server, and the share of
+its prefix blocks a cache could hit.
 """
 
 import json
@@ -111,20 +112,32 @@ class MooncakeTrace:
 
 @dataclass
 class TraceWindow:
-    """The requests of a trace that arrive in a window, and those of them a server takes."""
+    """
+    The requests of a trace that arrive in a window, and those of them a server takes; and of the
+    prefix blocks those send, how many an unbounded prefix cache would hit.
+    """
 
     requests: int = 0
     replayed: int = 0
     span_s: float = 0.0
+    hit_blocks: int = 0
+    total_blocks: int = 0
+
+    @property
+    def prefix_hit_rate(self) -> float | None:
+        return self.hit_blocks / self.total_blocks if self.total_blocks else None
 
 
 def trace_window(trace: Path, start_ms: int = 0, end_ms: int | None = None, max_isl: int | None = None) -> TraceWindow:
     """
     Count the requests of *trace* that arrive from *start_ms* to *end_ms*, inclusive, and those of
     them with ``input_length`` at most *max_isl*, the ones aiperf replays. *span_s* is when the
-    last request of the trace arrives. Raises OSError or ValueError for an unreadable trace.
+    last request of the trace arrives. A replayed request hits the blocks its prompt starts with that
+    an earlier replayed request sent, as aiperf counts its theoretical prefix cache hits for the
+    traces it can. Raises OSError or ValueError for an unreadable trace.
     """
     window = TraceWindow()
+    seen: set[int] = set()
     with trace.open(encoding="utf-8") as lines:
         for line in lines:
             if not line.strip():
@@ -135,7 +148,16 @@ def trace_window(trace: Path, start_ms: int = 0, end_ms: int | None = None, max_
             if timestamp < start_ms or (end_ms is not None and timestamp > end_ms):
                 continue
             window.requests += 1
-            window.replayed += max_isl is None or int(request["input_length"]) <= max_isl
+            if max_isl is not None and int(request["input_length"]) > max_isl:
+                continue
+            window.replayed += 1
+            blocks = request.get("hash_ids") or []
+            window.total_blocks += len(blocks)
+            for block in blocks:
+                if block not in seen:
+                    break
+                window.hit_blocks += 1
+            seen.update(blocks)
     return window
 
 

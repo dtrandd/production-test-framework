@@ -84,6 +84,20 @@ class TestTraceWindow:
         window = mooncake_workload.trace_window(_source(tmp_path), start_ms=1000, end_ms=2000, max_isl=8000)
         assert (window.requests, window.replayed, window.span_s) == (2, 1, 3.0)
 
+    def test_counts_the_leading_blocks_an_earlier_replayed_request_sent(self, tmp_path):
+        requests = [
+            {"timestamp": 0, "input_length": 1000, "hash_ids": [0, 1]},
+            {"timestamp": 1, "input_length": 9000, "hash_ids": [7]},
+            {"timestamp": 2, "input_length": 1500, "hash_ids": [0, 1, 2]},
+            {"timestamp": 3, "input_length": 1500, "hash_ids": [7, 0, 1]},
+        ]
+        source = _source(tmp_path, "".join(json.dumps(request) + "\n" for request in requests).encode())
+        window = mooncake_workload.trace_window(source, max_isl=8000)
+        assert (window.hit_blocks, window.total_blocks, window.prefix_hit_rate) == (2, 8, 0.25)
+
+    def test_no_blocks_have_no_hit_rate(self):
+        assert mooncake_workload.TraceWindow().prefix_hit_rate is None
+
 
 def test_the_workload_reports_no_sessions():
     assert mooncake_workload.MooncakeWorkload.workload_name == "Mooncake"

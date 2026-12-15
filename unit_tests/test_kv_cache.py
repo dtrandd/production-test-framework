@@ -11,6 +11,7 @@ import pytest
 from production_test_framework.agentx.server_metrics import SERVER_METRICS_FILE, WorkerKvStats, worker_kv_stats
 from production_test_framework.reporting.kv_cache import (
     TRANSFER_TITLE,
+    USAGE_CAPTION,
     USAGE_TITLE,
     kv_cache_usage_rows,
     kv_transfer_rows,
@@ -37,13 +38,20 @@ DISAGG = {
     "vllm:nixl_bytes_transferred": {"series": [_series(PREFILL, count=0), _series(DECODE, count=30, sum=9.0e10)]},
     "vllm:nixl_xfer_time_seconds": {"series": [_series(PREFILL, count=0), _series(DECODE, count=30, sum=4.5)]},
     "vllm:nixl_num_failed_transfers": {"series": [_series(PREFILL, total=0.0), _series(DECODE, total=1.0)]},
+    "vllm:prefix_cache_hits": {"series": [_series(PREFILL, total=250.0), _series(DECODE, total=0.0)]},
+    "vllm:prefix_cache_queries": {"series": [_series(PREFILL, total=1000.0), _series(DECODE, total=1000.0)]},
+    "vllm:external_prefix_cache_hits": {"series": [_series(DECODE, total=900.0)]},
+    "vllm:external_prefix_cache_queries": {"series": [_series(DECODE, total=1000.0)]},
+    "vllm:num_preemptions": {"series": [_series(PREFILL, total=0.0), _series(DECODE, total=3.0)]},
 }
 
 
 class TestWorkerKvStats:
     def test_reads_usage_and_transfers_by_endpoint(self, tmp_path):
         prefill, decode = worker_kv_stats(_export(tmp_path, DISAGG))
-        assert prefill == WorkerKvStats("node:8100", 20.0, 70.0, 75.0)
+        assert prefill == WorkerKvStats("node:8100", 20.0, 70.0, 75.0, prefix_hits=250.0, prefix_queries=1000.0)
+        assert (prefill.prefix_hit_pct, prefill.external_hit_pct) == (25.0, None)
+        assert (decode.prefix_hit_pct, decode.external_hit_pct, decode.preemptions) == (0.0, 90.0, 3)
         assert (decode.endpoint, decode.transfers, decode.bytes_transferred, decode.failed_transfers) == (
             "node:8200",
             30,
@@ -70,8 +78,8 @@ class TestWorkerKvStats:
 class TestKvCacheReport:
     def test_usage_rows_are_percent_to_one_decimal(self, tmp_path):
         assert kv_cache_usage_rows(worker_kv_stats(_export(tmp_path, DISAGG))) == [
-            ["node:8100", "20.0", "70.0", "75.0"],
-            ["node:8200", "30.0", "83.0", "99.9"],
+            ["node:8100", "20.0", "70.0", "75.0", "25.0", "-", "0"],
+            ["node:8200", "30.0", "83.0", "99.9", "0.0", "90.0", "3"],
         ]
 
     def test_transfer_rows_skip_workers_that_moved_nothing(self, tmp_path):
@@ -90,13 +98,13 @@ class TestKvCacheReport:
         usage = {"vllm:kv_cache_usage_perc": DISAGG["vllm:kv_cache_usage_perc"]}
         report_kv_cache(reporter, worker_kv_stats(_export(tmp_path, usage)))
         assert [call.kwargs["title"] for call in reporter.table.call_args_list] == [USAGE_TITLE]
-        reporter.note.assert_not_called()
+        assert [call.args[0] for call in reporter.note.call_args_list] == [USAGE_CAPTION]
 
     def test_a_disaggregated_run_gets_both_tables_and_the_caption(self, tmp_path):
         reporter = MagicMock()
         report_kv_cache(reporter, worker_kv_stats(_export(tmp_path, DISAGG)))
         assert [call.kwargs["title"] for call in reporter.table.call_args_list] == [USAGE_TITLE, TRANSFER_TITLE]
-        assert "decode worker" in reporter.note.call_args.args[0]
+        assert "pulls a request's KV cache" in reporter.note.call_args.args[0]
 
     def test_a_disaggregated_run_names_each_workers_role(self, tmp_path):
         reporter = MagicMock()
