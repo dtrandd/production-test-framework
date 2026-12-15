@@ -35,6 +35,7 @@ from .model_fit import (
     model_footprint,
     rope_override_problem,
 )
+from .mooncake_store import MooncakeStore, master_answers, master_metrics_url
 
 __all__ = [
     "AMD",
@@ -448,7 +449,8 @@ class VllmDeployment:
     ``vllm serve`` flags beyond model, port and tensor parallelism, as ``{flag_name: value}``; a
     mapping goes as JSON. *env* is set in each vLLM container, over the image's own. On NVIDIA
     GPUs the containers share *cuda_cache_dir* (default :func:`cuda_cache`) on the host for the
-    kernels the driver compiles. Containers are named after *name* and their logs saved to *log_dir*.
+    kernels the driver compiles. With *store*, a Mooncake master is started first and the workers
+    that use it pool their KV cache there. Containers are named after *name* and their logs saved to *log_dir*.
 
     :meth:`start` starts them and waits until *url* answers; :meth:`stop` removes them. Used as
     a context manager it does both, removing what it started if the start fails.
@@ -473,6 +475,7 @@ class VllmDeployment:
         cuda_cache_dir: str | None = None,
         name: str = "vllm",
         startup_timeout: float = STARTUP_TIMEOUT,
+        store: MooncakeStore | None = None,
     ) -> None:
         self.host = host
         self.model = model
@@ -490,6 +493,7 @@ class VllmDeployment:
         self.hf_token = hf_token
         self.name = name
         self.startup_timeout = startup_timeout
+        self.store = store
         self.worker_containers: list[str] = []
         self.containers: list[str] = []
 
@@ -524,6 +528,8 @@ class VllmDeployment:
             *self._cuda_cache_flags(),
             *(flag for key, value in self.env.items() for flag in ("--env", f"{key}={value}")),
         ]  # fmt: skip
+        if self.store:
+            self._start_store_master(self.store)
         for worker in self.workers:
             argv = [
                 "vllm", "serve", self.model,
@@ -534,14 +540,22 @@ class VllmDeployment:
                 ),
             ]  # fmt: skip
             flags = [*gpu_flags(self.vendor, worker.gpus), *shared]
+            transfer = {"kv_connector": connector, "kv_role": "kv_both"} if self.disaggregated else None
+            store = self.store if self.store and self.store.uses_store(worker.role) else None
+            if store:
+                transfer = store.transfer_config(transfer)
+                flags += [flag for key, value in store.worker_env().items() for flag in ("--env", f"{key}={value}")]
+            if transfer:
+                argv += ["--kv-transfer-config", json.dumps(transfer)]
             if self.disaggregated:
-                argv += ["--kv-transfer-config", json.dumps({"kv_connector": connector, "kv_role": "kv_both"})]
                 flags += ["--env", f"VLLM_NIXL_SIDE_CHANNEL_PORT={worker.side_channel_port}"]
             name = unique_container_name(self.name if worker.role == "server" else f"{self.name}-{worker.role}")
             self.worker_containers.append(name)
             # mosaic-vllm's own entrypoint, made explicit for images without it, such as ROCm's.
             flags += ["--entrypoint", "/bin/bash"]
-            self._run_container(name, flags, self.image, ["-c", shlex.join(argv)])
+            self._run_container(
+                name, flags, self.image, ["-c", store.worker_command(argv) if store else shlex.join(argv)]
+            )
         for name, worker in zip(self.worker_containers, self.workers, strict=True):
             self._wait_until_serving(name, worker.url, worker.gpus)
 
@@ -562,6 +576,17 @@ class VllmDeployment:
             flags = ["--network", "host", "--ulimit", f"nofile={ROUTER_OPEN_FILES}:{ROUTER_OPEN_FILES}"]
             self._run_container(router, flags, self.router_image, command)
             self._wait_until_serving(router, self.url)
+
+    def _start_store_master(self, store: MooncakeStore) -> None:
+        metrics = master_metrics_url(self.host.hostname)
+        if master_answers(metrics):
+            raise VllmError(f"a Mooncake master already answers at {metrics}; stop it, or start vLLM without a store")
+        name = unique_container_name(f"{self.name}-mooncake-master")
+        program, *options = store.master_command()
+        self._run_container(name, ["--network", "host", "--entrypoint", program], self.image, options)
+        poll_until(lambda: master_answers(metrics) or not self._running(name), timeout=60, interval=1)
+        if not master_answers(metrics):
+            raise VllmError(f"the Mooncake master does not answer at {metrics}; its log is {self._save_log(name)}")
 
     def _cuda_cache_flags(self) -> list[str]:
         """The ``docker run`` flags that mount the host's CUDA compile cache, made first so the host user owns it."""

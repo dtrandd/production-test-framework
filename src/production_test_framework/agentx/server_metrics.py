@@ -2,7 +2,8 @@
 # Copyright (c) 2026 Delos Data, Inc.
 """
 Each vLLM worker's KV cache usage, where its prompt tokens came from, its preemptions and its NIXL
-KV cache transfers, from the server metrics aiperf scraped during the profiling phase.
+KV cache transfers, and the Mooncake store they share if any, from the server metrics aiperf
+scraped during the profiling phase.
 """
 
 import json
@@ -15,7 +16,7 @@ from urllib.parse import urlsplit
 
 _log = logging.getLogger(__name__)
 
-__all__ = ["SERVER_METRICS_FILE", "WorkerKvStats", "worker_kv_stats"]
+__all__ = ["SERVER_METRICS_FILE", "MooncakeStoreStats", "WorkerKvStats", "mooncake_store_stats", "worker_kv_stats"]
 
 SERVER_METRICS_FILE = "server_metrics_export.json"
 
@@ -27,6 +28,20 @@ PROMPT_TOKENS_BY_SOURCE = "vllm:prompt_tokens_by_source"
 PREEMPTIONS = "vllm:num_preemptions"
 #: prompt_tokens_by_source's sources: found in the worker's prefix cache, pulled over its KV connector, or prefilled
 CACHE_HIT, KV_TRANSFER, COMPUTED = "local_cache_hit", "external_kv_transfer", "local_compute"
+STORE_BYTES = "vllm:mooncake_store_operation_bytes"
+STORE_OPERATIONS = "vllm:mooncake_store_operation"
+STORE_SECONDS = "vllm:mooncake_store_operation_time_seconds"
+STORE_LOAD, STORE_SAVE = "load_get", "save_put"
+
+#: The Mooncake master's metrics as aiperf exports them, without Prometheus's _total
+MASTER_CAPACITY = "master_total_capacity_bytes"
+MASTER_ALLOCATED = "master_allocated_bytes"
+MASTER_KEYS = "master_key_count"
+MASTER_EVICTED_KEYS = "master_evicted_key_count"
+MASTER_GETS = "total_get_nums_"
+MASTER_VALID_GETS = "valid_get_nums_"
+MASTER_PUTS_STARTED = "master_batch_put_start_items"
+MASTER_PUTS_ENDED = "master_batch_put_end_items"
 
 
 @dataclass(frozen=True)
@@ -34,8 +49,8 @@ class WorkerKvStats:
     """
     One worker, named by its metrics endpoint's ``host:port``: the % of its KV cache pool in use;
     its prompt tokens by where their KV cache came from; the requests it preempted for lack of KV
-    cache; and the NIXL transfers it made, which vLLM counts on the side that pulls the KV cache
-    (decode).
+    cache; the NIXL transfers it made, which vLLM counts on the side that pulls the KV cache
+    (decode); and what it loaded from and saved to a Mooncake store.
     """
 
     endpoint: str
@@ -50,6 +65,13 @@ class WorkerKvStats:
     transferred_tokens: float = 0.0
     computed_tokens: float = 0.0
     preemptions: int = 0
+    store_loaded_bytes: float = 0.0
+    store_load_seconds: float = 0.0
+    store_saved_bytes: float = 0.0
+    store_save_seconds: float = 0.0
+    #: At least this many
+    store_failed_loads: int = 0
+    store_failed_saves: int = 0
 
     def _share(self, tokens: float) -> float | None:
         total = self.cached_tokens + self.transferred_tokens + self.computed_tokens
@@ -74,6 +96,36 @@ class WorkerKvStats:
         return self.bytes_transferred / self.transfer_seconds if self.transfer_seconds > 0 else None
 
 
+@dataclass(frozen=True)
+class MooncakeStoreStats:
+    """
+    A Mooncake store over the run, from its master: the pool's bytes and keys, then what the run
+    added to each counter. None for a metric the master does not report.
+    """
+
+    capacity_bytes: float | None = None
+    allocated_avg_bytes: float | None = None
+    allocated_max_bytes: float | None = None
+    keys_avg: float | None = None
+    keys_max: float | None = None
+    evicted_keys: float | None = None
+    gets: float | None = None
+    valid_gets: float | None = None
+    puts_started: float | None = None
+    puts_ended: float | None = None
+
+    @property
+    def get_hit_rate(self) -> float | None:
+        return self.valid_gets / self.gets if self.gets and self.valid_gets is not None else None
+
+    @property
+    def puts_unfinished(self) -> float | None:
+        """Writes started and not ended in the run: dropped, or still in flight when it ended."""
+        if self.puts_started is None or self.puts_ended is None:
+            return None
+        return self.puts_started - self.puts_ended
+
+
 def _by_endpoint(metric: dict[str, Any] | None) -> dict[str, list[dict[str, Any]]]:
     found: dict[str, list[dict[str, Any]]] = {}
     for series in (metric or {}).get("series") or []:
@@ -83,16 +135,31 @@ def _by_endpoint(metric: dict[str, Any] | None) -> dict[str, list[dict[str, Any]
     return found
 
 
-def _by_source(metric: dict[str, Any] | None) -> dict[tuple[str, str], float]:
-    """Each endpoint's total per ``source`` label, summed across its engines."""
+def _by_label(metric: dict[str, Any] | None, label: str, stat: str = "total") -> dict[tuple[str, str], float]:
+    """Each endpoint's *stat* per value of *label*, summed across its engines."""
     found: dict[tuple[str, str], float] = {}
     for series in (metric or {}).get("series") or []:
         endpoint = urlsplit(series.get("endpoint_url") or "").netloc
-        source = (series.get("labels") or {}).get("source")
-        if endpoint and source:
-            found[endpoint, source] = found.get((endpoint, source), 0.0) + float(
-                (series.get("stats") or {}).get("total") or 0
+        value = (series.get("labels") or {}).get(label)
+        if endpoint and value:
+            found[endpoint, value] = found.get((endpoint, value), 0.0) + float(
+                (series.get("stats") or {}).get(stat) or 0
             )
+    return found
+
+
+def _failed_operations(metric: dict[str, Any] | None) -> dict[tuple[str, str], int]:
+    """
+    Each endpoint's failed store operations, at least. vLLM adds a status's series at its first
+    operation and aiperf counts from a series' first scrape, so one that counts 0 still had one.
+    """
+    found: dict[tuple[str, str], int] = {}
+    for series in (metric or {}).get("series") or []:
+        endpoint = urlsplit(series.get("endpoint_url") or "").netloc
+        labels = series.get("labels") or {}
+        if endpoint and labels.get("status", "ok") != "ok":
+            key = endpoint, labels.get("operation", "")
+            found[key] = found.get(key, 0) + max(1, int((series.get("stats") or {}).get("total") or 0))
     return found
 
 
@@ -106,20 +173,52 @@ def _total(stats: list[dict[str, Any]], key: str) -> float:
     return sum(float(s.get(key) or 0) for s in stats)
 
 
-def worker_kv_stats(artifact_dir: Path) -> list[WorkerKvStats]:
-    """Each worker's KV cache figures from *artifact_dir*'s server metrics, by endpoint; [] without them."""
+def _metrics(artifact_dir: Path) -> dict[str, Any]:
     path = Path(artifact_dir) / SERVER_METRICS_FILE
     try:
-        metrics = json.loads(path.read_text()).get("metrics") or {}
+        return json.loads(path.read_text()).get("metrics") or {}
     except FileNotFoundError:
-        return []
+        return {}
     except (OSError, ValueError, AttributeError) as exc:
         _log.warning("Could not read %s: %s", path, exc)
-        return []
+        return {}
+
+
+def mooncake_store_stats(artifact_dir: Path) -> MooncakeStoreStats | None:
+    """The Mooncake store's figures from *artifact_dir*'s server metrics; None when no master was scraped."""
+    metrics = _metrics(artifact_dir)
+    if MASTER_CAPACITY not in metrics:
+        return None
+
+    def stat(name: str, key: str) -> float | None:
+        values = [(series.get("stats") or {}).get(key) for series in (metrics.get(name) or {}).get("series") or []]
+        values = [float(value) for value in values if value is not None]
+        return sum(values) if values else None
+
+    return MooncakeStoreStats(
+        capacity_bytes=stat(MASTER_CAPACITY, "max"),
+        allocated_avg_bytes=stat(MASTER_ALLOCATED, "avg"),
+        allocated_max_bytes=stat(MASTER_ALLOCATED, "max"),
+        keys_avg=stat(MASTER_KEYS, "avg"),
+        keys_max=stat(MASTER_KEYS, "max"),
+        evicted_keys=stat(MASTER_EVICTED_KEYS, "total"),
+        gets=stat(MASTER_GETS, "total"),
+        valid_gets=stat(MASTER_VALID_GETS, "total"),
+        puts_started=stat(MASTER_PUTS_STARTED, "total"),
+        puts_ended=stat(MASTER_PUTS_ENDED, "total"),
+    )
+
+
+def worker_kv_stats(artifact_dir: Path) -> list[WorkerKvStats]:
+    """Each worker's KV cache figures from *artifact_dir*'s server metrics, by endpoint; [] without them."""
+    metrics = _metrics(artifact_dir)
     usage, sent, seconds, failed = (
         _by_endpoint(metrics.get(name)) for name in (KV_CACHE_USAGE, NIXL_BYTES, NIXL_SECONDS, NIXL_FAILED)
     )
-    sources = _by_source(metrics.get(PROMPT_TOKENS_BY_SOURCE))
+    sources = _by_label(metrics.get(PROMPT_TOKENS_BY_SOURCE), "source")
+    store_bytes = _by_label(metrics.get(STORE_BYTES), "operation")
+    store_failed = _failed_operations(metrics.get(STORE_OPERATIONS))
+    store_seconds = _by_label(metrics.get(STORE_SECONDS), "operation", "sum")
     preemptions = _by_endpoint(metrics.get(PREEMPTIONS))
     return [
         WorkerKvStats(
@@ -135,6 +234,12 @@ def worker_kv_stats(artifact_dir: Path) -> list[WorkerKvStats]:
             transferred_tokens=sources.get((endpoint, KV_TRANSFER), 0.0),
             computed_tokens=sources.get((endpoint, COMPUTED), 0.0),
             preemptions=int(_total(preemptions.get(endpoint, []), "total")),
+            store_loaded_bytes=store_bytes.get((endpoint, STORE_LOAD), 0.0),
+            store_load_seconds=store_seconds.get((endpoint, STORE_LOAD), 0.0),
+            store_saved_bytes=store_bytes.get((endpoint, STORE_SAVE), 0.0),
+            store_save_seconds=store_seconds.get((endpoint, STORE_SAVE), 0.0),
+            store_failed_loads=store_failed.get((endpoint, STORE_LOAD), 0),
+            store_failed_saves=store_failed.get((endpoint, STORE_SAVE), 0),
         )
         for endpoint in sorted(usage.keys() | sent.keys())
     ]

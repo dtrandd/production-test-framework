@@ -169,3 +169,4 @@ class MooncakeWorkload(AgentxWorkload):
 
     workload_name = "Mooncake"
     has_sessions = False
+    prefix_block_tokens = 512

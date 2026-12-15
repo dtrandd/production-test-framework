@@ -9,6 +9,7 @@ import pytest
 
 from production_test_framework.ssh import CommandResult
 from production_test_framework.vllm import server
+from production_test_framework.vllm.mooncake_store import MooncakeStore
 from production_test_framework.vllm.server import (
     AMD,
     NVIDIA,
@@ -254,6 +255,32 @@ class TestDeployment:
         assert "--disable-retries" in command and "--disable-circuit-breaker" in command
         assert router[router.index("--ulimit") + 1] == f"nofile={server.ROUTER_OPEN_FILES}:{server.ROUTER_OPEN_FILES}"
         assert len(deployment.worker_containers) == 2 and deployment.containers[-1].startswith("agentx-router-")
+
+    def test_a_store_starts_its_master_first_and_only_prefill_uses_it(self, tmp_path):
+        host = FakeHost()
+        workers = disaggregated_workers(Pool(), Pool())
+        with patch.object(server, "master_answers", side_effect=[False, True, True]):
+            _deployment(host, workers, log_dir=tmp_path, store=MooncakeStore("32GB", "rdma", "mlx5_0")).start()
+        master, prefill, decode, _ = host.docker_runs()
+        assert master[master.index("--entrypoint") + 1] == "mooncake_master" and "--metrics_port=9003" in master
+        assert "PYTHONHASHSEED=0" in prefill and "MOONCAKE_CONFIG_PATH=/tmp/mooncake.json" in prefill
+        assert '"global_segment_size": "32GB"' in prefill[-1] and '"device_name": "mlx5_0"' in prefill[-1]
+        assert prefill[-1].index("NixlConnector") < prefill[-1].index("MooncakeStoreConnector")
+        assert "MooncakeStoreConnector" not in decode[-1] and "NixlConnector" in decode[-1]
+
+    def test_an_aggregated_server_uses_the_store_alone(self, tmp_path):
+        host = FakeHost()
+        with patch.object(server, "master_answers", side_effect=[False, True, True]):
+            _deployment(host, aggregated_workers(8080, 1), log_dir=tmp_path, store=MooncakeStore()).start()
+        command = host.docker_runs()[1][-1]
+        assert "MooncakeStoreConnector" in command and "MultiConnector" not in command
+
+    def test_a_store_already_running_is_not_replaced(self, tmp_path):
+        with (
+            patch.object(server, "master_answers", return_value=True),
+            pytest.raises(VllmError, match="a Mooncake master already answers"),
+        ):
+            _deployment(FakeHost(), aggregated_workers(8080, 1), log_dir=tmp_path, store=MooncakeStore()).start()
 
     def test_hf_token_goes_on_stdin(self, tmp_path):
         host = FakeHost()

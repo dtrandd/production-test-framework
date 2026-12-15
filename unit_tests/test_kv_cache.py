@@ -8,14 +8,27 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from production_test_framework.agentx.server_metrics import SERVER_METRICS_FILE, WorkerKvStats, worker_kv_stats
+from production_test_framework.agentx.server_metrics import (
+    SERVER_METRICS_FILE,
+    MooncakeStoreStats,
+    WorkerKvStats,
+    mooncake_store_stats,
+    worker_kv_stats,
+)
 from production_test_framework.reporting.kv_cache import (
+    HANDOFF_TITLE,
+    HIT_RATE_TITLE,
+    STORE_TITLE,
     TRANSFER_TITLE,
     USAGE_CAPTION,
     USAGE_TITLE,
+    handoff_rows,
+    hit_rate_rows,
     kv_cache_usage_rows,
     kv_transfer_rows,
+    mooncake_store_rows,
     report_kv_cache,
+    worker_roles,
 )
 
 PREFILL = "http://node:8100/metrics"
@@ -118,14 +131,18 @@ class TestKvCacheReport:
     def test_a_disaggregated_run_gets_both_tables_and_the_caption(self, tmp_path):
         reporter = MagicMock()
         report_kv_cache(reporter, worker_kv_stats(_export(tmp_path, DISAGG)))
-        assert [call.kwargs["title"] for call in reporter.table.call_args_list] == [USAGE_TITLE, TRANSFER_TITLE]
+        assert [call.kwargs["title"] for call in reporter.table.call_args_list] == [
+            USAGE_TITLE,
+            HIT_RATE_TITLE,
+            TRANSFER_TITLE,
+        ]
         assert "pulls a request's KV cache" in reporter.note.call_args.args[0]
 
     def test_a_disaggregated_run_names_each_workers_role(self, tmp_path):
         reporter = MagicMock()
         stats = worker_kv_stats(_export(tmp_path, DISAGG))
         report_kv_cache(reporter, stats, {"node:8100": "prefill", "node:8200": "decode"})
-        usage, transfers = reporter.table.call_args_list
+        usage, _, transfers = reporter.table.call_args_list
         assert usage.args[0][:2] == ["role", "worker"] and transfers.args[0][:2] == ["role", "worker"]
         assert [row[:2] for row in usage.args[1]] == [["prefill", "node:8100"], ["decode", "node:8200"]]
         assert transfers.args[1] == [["decode", "node:8200", "30", "90.0", "4.5", "20.0", "1"]]
@@ -145,3 +162,120 @@ class TestKvCacheReport:
         reporter = MagicMock()
         report_kv_cache(reporter, [])
         reporter.table.assert_not_called()
+
+
+MASTER = "http://node:9003/metrics"
+
+
+def _labelled(url: str, label: str, value: str, **stats) -> dict:
+    return {**_series(url, **stats), "labels": {label: value}}
+
+
+STORE = {
+    **DISAGG,
+    "vllm:prompt_tokens_by_source": {
+        "series": [
+            _labelled(PREFILL, "source", "local_cache_hit", total=200.0),
+            _labelled(PREFILL, "source", "external_kv_transfer", total=300.0),
+            _labelled(PREFILL, "source", "local_compute", total=500.0),
+            _labelled(DECODE, "source", "external_kv_transfer", total=1000.0),
+        ]
+    },
+    "vllm:mooncake_store_operation_bytes": {
+        "series": [
+            _labelled(PREFILL, "operation", "load_get", total=4e9),
+            _labelled(PREFILL, "operation", "save_put", total=6e9),
+        ]
+    },
+    "vllm:mooncake_store_operation_time_seconds": {
+        "series": [
+            _labelled(PREFILL, "operation", "load_get", count=2, sum=2.0),
+            _labelled(PREFILL, "operation", "save_put", count=2, sum=12.0),
+        ]
+    },
+    "vllm:mooncake_store_operation": {
+        "series": [
+            {**_series(PREFILL, total=0.0), "labels": {"operation": "load_get", "status": status}}
+            for status in ("ok", "partial_failure")
+        ]
+    },
+    "master_total_capacity_bytes": {"series": [_series(MASTER, avg=1e11, max=1e11)]},
+    "master_allocated_bytes": {"series": [_series(MASTER, avg=2e10, max=8e10)]},
+    "master_key_count": {"series": [_series(MASTER, avg=200.0, max=800.0)]},
+    "master_evicted_key_count": {"series": [_series(MASTER, total=40.0)]},
+    "total_get_nums_": {"series": [_series(MASTER, total=100.0)]},
+    "valid_get_nums_": {"series": [_series(MASTER, total=99.0)]},
+    "master_batch_put_start_items": {"series": [_series(MASTER, total=900.0)]},
+    "master_batch_put_end_items": {"series": [_series(MASTER, total=890.0)]},
+}
+
+
+class TestMooncakeStore:
+    def test_no_master_scraped_is_no_store(self, tmp_path):
+        assert mooncake_store_stats(tmp_path) is None
+        assert mooncake_store_stats(_export(tmp_path, DISAGG)) is None
+
+    def test_reads_the_masters_metrics(self, tmp_path):
+        store = mooncake_store_stats(_export(tmp_path, STORE))
+        assert (store.capacity_bytes, store.allocated_max_bytes, store.keys_max, store.evicted_keys) == (
+            1e11,
+            8e10,
+            800.0,
+            40.0,
+        )
+        assert (store.get_hit_rate, store.puts_unfinished) == (0.99, 10.0)
+
+    def test_rows(self, tmp_path):
+        _export(tmp_path, STORE)
+        rows = {
+            name: value
+            for name, value, _ in mooncake_store_rows(mooncake_store_stats(tmp_path), worker_kv_stats(tmp_path))
+        }
+        assert (rows["used, mean"], rows["used, max"], rows["get hit rate (master)"]) == ("20.0", "80.0", "99.0")
+        assert (rows["writes not finished"], rows["keys evicted"]) == ("10", "40")
+        assert (rows["loaded by workers, rate"], rows["saved by workers, rate"]) == ("2.00", "0.50")
+        assert rows["loaded by workers, failed"] == "at least 1" and "saved by workers, failed" not in rows
+
+    def test_a_metric_the_master_lacks_is_a_dash(self):
+        rows = {name: value for name, value, _ in mooncake_store_rows(MooncakeStoreStats(capacity_bytes=1e9))}
+        assert rows["capacity"] == "1.0" and {rows["gets"], rows["used, max"], rows["writes not finished"]} == {"-"}
+
+    def test_the_report_adds_the_store_and_the_handoff(self, tmp_path):
+        reporter = MagicMock()
+        _export(tmp_path, STORE)
+        report_kv_cache(reporter, worker_kv_stats(tmp_path), None, mooncake_store_stats(tmp_path))
+        assert [call.kwargs["title"] for call in reporter.table.call_args_list] == [
+            USAGE_TITLE,
+            HIT_RATE_TITLE,
+            TRANSFER_TITLE,
+            HANDOFF_TITLE,
+            STORE_TITLE,
+        ]
+
+
+class TestRoles:
+    def test_the_worker_that_pulls_is_decode_unless_named(self, tmp_path):
+        stats = worker_kv_stats(_export(tmp_path, DISAGG))
+        assert worker_roles(stats) == {"node:8100": "prefill", "node:8200": "decode"}
+        assert worker_roles(stats, {"node:8100": "decode"})["node:8100"] == "decode"
+        assert worker_roles([WorkerKvStats("node:8080")], {"node:8080": "server"}) == {}
+
+    def test_the_handoff_is_not_a_store_hit(self, tmp_path):
+        stats = worker_kv_stats(_export(tmp_path, STORE))
+        roles = worker_roles(stats)
+        assert hit_rate_rows(stats, roles, store=True) == [
+            ["prefill", "1,000", "20.0", "37.5", "-", "50.0"],
+            ["decode", "1,000", "0.0", "-", "100.0", "0.0"],
+        ]
+        assert hit_rate_rows(stats, roles, store=False)[0][3] == "no store"
+
+    def test_handoff_rows(self, tmp_path):
+        stats = worker_kv_stats(_export(tmp_path, STORE))
+        rows = {name: value for name, value, _ in handoff_rows(stats, worker_roles(stats))}
+        assert (rows["transfers"], rows["data per transfer, mean"], rows["time per transfer, mean"]) == (
+            "30",
+            "3.00",
+            "150.0",
+        )
+        assert rows["rate per transfer"] == "20.00"
+        assert handoff_rows(stats, {}) == []

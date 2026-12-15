@@ -259,6 +259,8 @@ class AgentxWorkload(HarnessWorkload):
     log_name = "aiperf.log"
     #: Whether the replayed requests form multi-call sessions worth reporting as such
     has_sessions = True
+    #: The tokens of a trace's prefix block, to report TTFT by cached tokens; None to leave that out
+    prefix_block_tokens: ClassVar[int | None] = None
 
     def __init__(
         self,
