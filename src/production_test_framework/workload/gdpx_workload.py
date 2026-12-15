@@ -377,3 +377,7 @@ class GdpxWorkload(AgentxWorkload):
     """
 
     workload_name = "GDPx"
+
+    def command_env(self) -> dict[str, str]:
+        # aiperf takes the context a compaction restarts for a parallel agent, run outside the concurrency limit.
+        return {**super().command_env(), "AIPERF_DATASET_WEKA_SPLIT_FLATTENED_AGENTS": "false"}

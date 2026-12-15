@@ -14,7 +14,7 @@ from production_test_framework.reporting import agentx as report_agentx
 from production_test_framework.reporting.formatting import ReportFormat
 from production_test_framework.reporting.report import Reporter
 from production_test_framework.workload import gdpx_workload as gdpx
-from production_test_framework.workload.agentx_workload import AgentxHarness, AgentxResult
+from production_test_framework.workload.agentx_workload import AgentxHarness, AgentxResult, AgentxWorkload
 from production_test_framework.workload.workload import WorkloadResult, WorkloadStatus
 
 NAME = "gdpx-lead_lag/glm-5-3-2/transcript.0a1b2c.jsonl.gz"
@@ -195,6 +195,18 @@ class TestWekaTrace:
         assert (summary.traces, summary.requests, summary.calls, summary.truncated) == (1, 2, 4, 1)
         assert summary.skipped == [short.name]
         assert json.loads((tmp_path / "out" / f"{long.name}.json").read_text())["hash_id_scope"] == "local"
+
+
+class TestGdpxWorkload:
+    def test_keeps_each_session_one_conversation(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("AIPERF_DATASET_WEKA_SPLIT_FLATTENED_AGENTS", raising=False)
+        options = {"concurrency": 4, "custom_dataset_type": "weka_trace"}
+        harness = AgentxHarness(root=tmp_path / "home")
+        workload = gdpx.GdpxWorkload(harness=harness, aiperf_options=options, run_dir=tmp_path / "run", plots=False)
+        agentx = AgentxWorkload(harness=harness, aiperf_options=options, run_dir=tmp_path / "agentx", plots=False)
+        assert workload.command_env()["AIPERF_DATASET_WEKA_SPLIT_FLATTENED_AGENTS"] == "false"
+        assert workload.command_env()["AIPERF_DATASET_MMAP_CACHE_ENABLED"] == "false"
+        assert "AIPERF_DATASET_WEKA_SPLIT_FLATTENED_AGENTS" not in agentx.command_env()
 
 
 class TestReportGdpx:
