@@ -295,6 +295,19 @@ class TestReportAgentx:
         assert "session duration p50" in html
         assert "Session duration" in html
 
+    def test_leaves_out_sessions_for_a_trace_without_them(self, report, workload, tmp_path):
+        record = {
+            "metadata": {"conversation_id": "c", "x_correlation_id": "a", "credit_issued_ns": 0, "request_end_ns": 3e9}
+        }
+        (tmp_path / "profile_export.jsonl").write_text(json.dumps(record) + "\n")
+        result = AgentxResult(run_dir=tmp_path, artifact_dir=tmp_path, aggregate=AGGREGATE, scored=SCORED)
+        workload.has_sessions = False
+        report.start_test("t.py::a")
+        report_agentx.report_agentx_result(
+            report, workload, WorkloadResult(0.0, 60.0, result, WorkloadStatus.COMPLETED)
+        )
+        assert "AgentX sessions" not in _rendered(report)
+
     def test_a_failed_run_reports_its_output(self, report, workload):
         report.start_test("t.py::a")
         report_agentx.report_agentx_result(

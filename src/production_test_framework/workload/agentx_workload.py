@@ -248,6 +248,8 @@ class AgentxWorkload(HarnessWorkload):
 
     workload_name = "AgentX"
     log_name = "aiperf.log"
+    #: Whether the replayed requests form multi-call sessions worth reporting as such
+    has_sessions = True
 
     def __init__(
         self,

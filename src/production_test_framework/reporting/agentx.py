@@ -473,7 +473,7 @@ def report_agentx_result(
         case AgentxResult() as agentx:
             reporter.note(f"{name} artifacts: {display_path(agentx.run_dir)}")
             _report_agentx_tables(reporter, name, agentx, result.runtime)
-            sessions = aiperf_session_latency(agentx.artifact_dir / PROFILE_EXPORT_FILE)
+            sessions = workload.has_sessions and aiperf_session_latency(agentx.artifact_dir / PROFILE_EXPORT_FILE)
             if sessions:
                 reporter.table(["measure", "value", "unit"], session_rows(sessions), title=f"{name} sessions", left={2})
             report_power(reporter, power)
