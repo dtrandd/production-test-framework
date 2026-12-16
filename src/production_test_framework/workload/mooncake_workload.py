@@ -123,10 +123,11 @@ class MooncakeTrace:
 
 @dataclass
 class TraceWindow:
-    """The requests of a trace that arrive in a window, and those of them a server takes."""
+    """The requests of a trace that arrive in a window, those of them a server takes, and those of these capped."""
 
     requests: int = 0
     replayed: int = 0
+    capped: int = 0
     span_s: float = 0.0
 
 
@@ -146,18 +147,27 @@ def _fits(request: dict[str, Any], max_isl: int | None) -> bool:
     return max_isl is None or int(request["input_length"]) <= max_isl
 
 
-def trace_window(trace: Path, start_ms: int = 0, end_ms: int | None = None, max_isl: int | None = None) -> TraceWindow:
+def trace_window(
+    trace: Path,
+    start_ms: int = 0,
+    end_ms: int | None = None,
+    max_isl: int | None = None,
+    max_osl: int | None = None,
+) -> TraceWindow:
     """
     Count the requests of *trace* that arrive from *start_ms* to *end_ms*, inclusive, and those of
-    them with ``input_length`` at most *max_isl*, the ones aiperf replays. *span_s* is when the
-    last request of the trace arrives. Raises OSError or ValueError for an unreadable trace.
+    them with ``input_length`` at most *max_isl*, the ones aiperf replays; *capped* are those of
+    these whose ``output_length`` is over *max_osl*. *span_s* is when the last request of the trace
+    arrives. Raises OSError or ValueError for an unreadable trace.
     """
     window = TraceWindow()
     for request in _requests(trace):
         window.span_s = max(window.span_s, int(request["timestamp"]) / 1000)
         if _arrives(request, start_ms, end_ms):
             window.requests += 1
-            window.replayed += _fits(request, max_isl)
+            if _fits(request, max_isl):
+                window.replayed += 1
+                window.capped += max_osl is not None and int(request.get("output_length") or 0) > max_osl
     return window
 
 
@@ -219,12 +229,13 @@ def expected_hit_rate(
     prefill_workers: int,
     gpu_cache_tokens: float,
     store_cache_tokens: float = 0,
+    block_tokens: int = BLOCK_TOKENS,
 ) -> ExpectedHitRate:
     """
     Estimate the prefix cache hit rate of the requests :func:`trace_window` counts as replayed, on
     *prefill_workers* behind a round robin router. Each worker's GPUs hold *gpu_cache_tokens*, and
     the Mooncake store the workers share *store_cache_tokens*, its whole capacity: 0 for no store.
-    ``math.inf`` is no limit.
+    ``math.inf`` is no limit. The trace's ``hash_ids`` are *block_tokens* each.
 
     A request looks for the blocks its prompt starts with in its worker's cache, then in the store for
     the rest, and leaves all of its blocks in both. Both evict the least recently used blocks. It leaves
@@ -234,8 +245,8 @@ def expected_hit_rate(
     """
     if prefill_workers < 1 or gpu_cache_tokens < 0 or store_cache_tokens < 0:
         raise ValueError("expected_hit_rate needs at least 1 prefill worker, and no negative cache size")
-    gpus = itertools.cycle([_LruBlocks(gpu_cache_tokens / BLOCK_TOKENS) for _ in range(prefill_workers)])
-    limit = HIGH_WATERMARK * store_cache_tokens / BLOCK_TOKENS
+    gpus = itertools.cycle([_LruBlocks(gpu_cache_tokens / block_tokens) for _ in range(prefill_workers)])
+    limit = HIGH_WATERMARK * store_cache_tokens / block_tokens
     store = _LruBlocks(limit, keep=limit * (1 - EVICTION_RATIO))
     rate = ExpectedHitRate()
     for request in _requests(trace):
@@ -247,7 +258,7 @@ def expected_hit_rate(
         in_gpu = gpu.leading(blocks)
         in_store = store.leading(blocks, in_gpu)
         # The last block is seldom full, and vLLM always computes a prompt's last token
-        gpu_tokens, cached_tokens = (max(0, min(n * BLOCK_TOKENS, length - 1)) for n in (in_gpu, in_store))
+        gpu_tokens, cached_tokens = (max(0, min(n * block_tokens, length - 1)) for n in (in_gpu, in_store))
         rate.prompt_tokens += length
         rate.gpu_tokens += gpu_tokens
         rate.store_tokens += cached_tokens - gpu_tokens
