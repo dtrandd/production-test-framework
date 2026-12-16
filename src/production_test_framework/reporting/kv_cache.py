@@ -31,8 +31,8 @@ TRANSFER_TITLE = "KV cache transfers (NIXL)"
 
 TRANSFER_CAPTION = (
     "vLLM counts each transfer on the decode worker that pulls a request's KV cache from a prefill "
-    "worker. Transfers overlap, so their summed time can exceed the run; GB/s per transfer is the data "
-    "moved over that summed time."
+    "worker. Each of the worker's GPUs makes its own. Transfers overlap, so their summed time can exceed "
+    "the run; GB/s per transfer is the data moved over that summed time."
 )
 
 HIT_RATE_TITLE = "KV cache hit rate by role"
@@ -45,7 +45,11 @@ HIT_RATE_CAPTION = (
 HANDOFF_TITLE = "P to D handoff"
 HANDOFF_CAPTION = (
     "The KV cache decode workers pulled from prefill workers over NIXL, apart from what prefill loaded from "
-    "the Mooncake store."
+    "the Mooncake store. Each decode GPU makes its own transfers, and vLLM pools a worker's GPUs, so the "
+    "figures per GPU are means. Every GPU in a worker receives KV cache for all of the worker's prompt tokens, "
+    "so those are not divided among them. A request waits for the slowest of its transfers, which vLLM does not "
+    "report: with several, its time is between their mean and the request's mean time queued on decode, which "
+    "includes them, or their sum if that is less."
 )
 
 STORE_TITLE = "Mooncake store"
@@ -160,24 +164,57 @@ def hit_rate_rows(stats: Sequence[WorkerKvStats], roles: Mapping[str, str], stor
     return rows
 
 
-def handoff_rows(stats: Sequence[WorkerKvStats], roles: Mapping[str, str]) -> list[list[str]]:
-    """The decode workers' pulls from prefill as ``(measure, value, unit)``; [] when there were none."""
+def _count(value: float) -> str:
+    return f"{value:,.2f}".rstrip("0").rstrip(".")
+
+
+def handoff_rows(
+    stats: Sequence[WorkerKvStats], roles: Mapping[str, str], decode_gpus: int | None = None
+) -> list[list[str]]:
+    """
+    The decode workers' pulls from prefill as ``(measure, all decode GPUs, per decode GPU, per
+    request)``; [] when there were none. Without *decode_gpus*, the total across the decode workers,
+    what depends on it is "-".
+    """
     decode = [w for w in stats if roles.get(w.endpoint) == "decode"]
     transfers = sum(w.transfers for w in decode)
     if not transfers:
         return []
+    failed, requests = sum(w.failed_transfers for w in decode), sum(w.requests for w in decode)
     moved, seconds = sum(w.bytes_transferred for w in decode), sum(w.transfer_seconds for w in decode)
     handed = sum(w.transferred_tokens for w in decode)
-    total = handed + sum(w.cached_tokens + w.computed_tokens for w in decode)
+    share = _share(handed, handed + sum(w.cached_tokens + w.computed_tokens for w in decode))
+    share = share if share == "-" else f"{share}%"
+
+    def per(whole: float, parts: int | None, form=_count) -> str:
+        return form(whole / parts) if parts else "-"
+
+    tokens_per_gpu, gpu_data = "-", f"{moved / transfers / 1e9:.2f} GB per transfer"
+    if decode_gpus:
+        tokens_per_gpu = f"{handed / len(decode):,.0f}"
+        gpu_data = f"{moved / decode_gpus / 1e9:,.1f} GB, {gpu_data}"
+
+    time = rate = request_time = request_rate = "-"
+    if seconds > 0:
+        mean, speed = seconds / transfers, moved / seconds / 1e9
+        time, rate = f"{1000 * mean:,.1f} ms per transfer", f"{speed:.2f} GB/s per transfer"
+        if requests:
+            each = max(1, round(transfers / requests))
+            request_time, request_rate = f"{1000 * mean:,.1f} ms", f"{each * speed:.2f} GB/s"
+            if each > 1:
+                longest = each * mean
+                if queued := sum(w.queue_seconds for w in decode) / requests:
+                    longest = max(mean, min(longest, queued))
+                request_time = f"{1000 * mean:,.1f} to {1000 * longest:,.1f} ms"
+                request_rate = f"{each * speed * mean / longest:.2f} to {each * speed:.2f} GB/s"
     return [
-        ["transfers", f"{transfers:,}", ""],
-        ["failed transfers", f"{sum(w.failed_transfers for w in decode):,}", ""],
-        ["prompt tokens handed off", format_number(handed, ",.0f"), "tokens"],
-        ["share of decode's prompt tokens", _share(handed, total), "%"],
-        ["data moved", f"{moved / 1e9:,.1f}", "GB"],
-        ["data per transfer, mean", f"{moved / transfers / 1e9:.2f}", "GB"],
-        ["time per transfer, mean", f"{1000 * seconds / transfers:,.1f}", "ms"],
-        ["rate per transfer", f"{moved / seconds / 1e9:.2f}" if seconds > 0 else "-", "GB/s"],
+        ["successful transfers", _count(transfers), per(transfers, decode_gpus), per(transfers, requests)],
+        ["failed transfers", _count(failed), per(failed, decode_gpus), per(failed, requests)],
+        ["prompt tokens handed off", f"{handed:,.0f}", tokens_per_gpu, per(handed, requests, "{:,.0f}".format)],
+        ["decode's prompt tokens received from prefill", share, share, share],
+        ["data moved", f"{moved / 1e9:,.1f} GB", gpu_data, per(moved / 1e9, requests, "{:,.2f} GB".format)],
+        ["time", "-", time, request_time],
+        ["rate", "-", rate, request_rate],
     ]
 
 
@@ -226,10 +263,11 @@ def report_kv_cache(
     stats: Sequence[WorkerKvStats],
     roles: Mapping[str, str] | None = None,
     store: MooncakeStoreStats | None = None,
+    decode_gpus: int | None = None,
 ) -> None:
     """
-    The KV cache usage table; for a disaggregated run, the hit rate by role and the transfers; and
-    with a Mooncake *store*, its table and the P to D handoff's. Nothing without *stats* or *store*.
+    The KV cache usage table; for a disaggregated run, the hit rate by role, the transfers and the P
+    to D handoff across its *decode_gpus*; and a Mooncake *store*'s. Nothing without *stats* or *store*.
     *roles* maps a worker's ``host:port`` to its role, shown in its own column when the run is
     disaggregated; see :func:`worker_roles` for those it leaves out.
     """
@@ -256,10 +294,10 @@ def report_kv_cache(
             title=TRANSFER_TITLE,
         )
         reporter.note(TRANSFER_CAPTION)
+    if handoff := handoff_rows(stats, roles, decode_gpus):
+        reporter.table(["measure", "all decode GPUs", "per decode GPU", "per request"], handoff, title=HANDOFF_TITLE)
+        reporter.note(HANDOFF_CAPTION)
     if store is None:
         return
-    if handoff := handoff_rows(stats, roles):
-        reporter.table(["measure", "value", "unit"], handoff, title=HANDOFF_TITLE, left={2})
-        reporter.note(HANDOFF_CAPTION)
     reporter.table(["measure", "value", "unit"], mooncake_store_rows(store, stats), title=STORE_TITLE, left={2})
     reporter.note(STORE_CAPTION)

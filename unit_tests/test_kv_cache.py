@@ -128,21 +128,22 @@ class TestKvCacheReport:
         assert [call.kwargs["title"] for call in reporter.table.call_args_list] == [USAGE_TITLE]
         assert [call.args[0] for call in reporter.note.call_args_list] == [USAGE_CAPTION]
 
-    def test_a_disaggregated_run_gets_both_tables_and_the_caption(self, tmp_path):
+    def test_a_disaggregated_run_gets_the_transfers_and_the_handoff(self, tmp_path):
         reporter = MagicMock()
         report_kv_cache(reporter, worker_kv_stats(_export(tmp_path, DISAGG)))
         assert [call.kwargs["title"] for call in reporter.table.call_args_list] == [
             USAGE_TITLE,
             HIT_RATE_TITLE,
             TRANSFER_TITLE,
+            HANDOFF_TITLE,
         ]
-        assert "pulls a request's KV cache" in reporter.note.call_args.args[0]
+        assert "pulls a request's KV cache" in reporter.note.call_args_list[2].args[0]
 
     def test_a_disaggregated_run_names_each_workers_role(self, tmp_path):
         reporter = MagicMock()
         stats = worker_kv_stats(_export(tmp_path, DISAGG))
         report_kv_cache(reporter, stats, {"node:8100": "prefill", "node:8200": "decode"})
-        usage, _, transfers = reporter.table.call_args_list
+        usage, _, transfers, _ = reporter.table.call_args_list
         assert usage.args[0][:2] == ["role", "worker"] and transfers.args[0][:2] == ["role", "worker"]
         assert [row[:2] for row in usage.args[1]] == [["prefill", "node:8100"], ["decode", "node:8200"]]
         assert transfers.args[1] == [["decode", "node:8200", "30", "90.0", "4.5", "20.0", "1"]]
@@ -269,13 +270,64 @@ class TestRoles:
         ]
         assert hit_rate_rows(stats, roles, store=False)[0][3] == "no store"
 
-    def test_handoff_rows(self, tmp_path):
+    @pytest.mark.parametrize(
+        "queued, time, rate",
+        [
+            (0.992, "862.0 to 992.0 ms", "1.59 to 1.83 GB/s"),
+            (60, "862.0 to 3,448.0 ms", "0.46 to 1.83 GB/s"),
+            (0, "862.0 to 3,448.0 ms", "0.46 to 1.83 GB/s"),
+        ],
+        ids=["queue time", "backed up", "no queue time"],
+    )
+    def test_handoff_rows_split_a_worker_across_its_gpus(self, queued, time, rate):
+        stats = [
+            WorkerKvStats(
+                "node:8200",
+                transfers=2144,
+                bytes_transferred=843.3e9,
+                transfer_seconds=2144 * 0.862,
+                transferred_tokens=5_701_441,
+                cached_tokens=274_910,
+                requests=536,
+                queue_seconds=536 * queued,
+            )
+        ]
+        assert handoff_rows(stats, {"node:8200": "decode"}, decode_gpus=4) == [
+            ["successful transfers", "2,144", "536", "4"],
+            ["failed transfers", "0", "0", "0"],
+            ["prompt tokens handed off", "5,701,441", "5,701,441", "10,637"],
+            ["decode's prompt tokens received from prefill", "95.4%", "95.4%", "95.4%"],
+            ["data moved", "843.3 GB", "210.8 GB, 0.39 GB per transfer", "1.57 GB"],
+            ["time", "-", "862.0 ms per transfer", time],
+            ["rate", "-", "0.46 GB/s per transfer", rate],
+        ]
+
+    def test_handoff_rows_with_one_transfer_a_request_are_exact(self):
+        stats = [
+            WorkerKvStats(
+                f"node:820{i}",
+                transfers=10,
+                bytes_transferred=2e10,
+                transfer_seconds=1,
+                transferred_tokens=1000,
+                requests=10,
+            )
+            for i in (0, 1)
+        ]
+        rows = {row[0]: row[1:] for row in handoff_rows(stats, {w.endpoint: "decode" for w in stats}, decode_gpus=2)}
+        assert rows["prompt tokens handed off"] == ["2,000", "1,000", "100"]
+        assert (rows["time"][2], rows["rate"][2]) == ("100.0 ms", "20.00 GB/s")
+
+    def test_handoff_rows_without_the_gpus_or_requests(self, tmp_path):
         stats = worker_kv_stats(_export(tmp_path, STORE))
-        rows = {name: value for name, value, _ in handoff_rows(stats, worker_roles(stats))}
-        assert (rows["transfers"], rows["data per transfer, mean"], rows["time per transfer, mean"]) == (
-            "30",
-            "3.00",
-            "150.0",
-        )
-        assert rows["rate per transfer"] == "20.00"
+        rows = {row[0]: row[1:] for row in handoff_rows(stats, worker_roles(stats))}
+        assert rows["successful transfers"] == ["30", "-", "-"]
+        assert rows["data moved"] == ["90.0 GB", "3.00 GB per transfer", "-"]
+        assert rows["time"] == ["-", "150.0 ms per transfer", "-"]
         assert handoff_rows(stats, {}) == []
+
+    def test_requests_are_summed_over_finish_reasons_and_time_queued(self, tmp_path):
+        finished = {"series": [_series(DECODE, total=3.0), _series(DECODE, total=2.0)]}
+        queued = {"vllm:request_queue_time_seconds": {"series": [_series(DECODE, count=5, sum=1.5)]}}
+        _, decode = worker_kv_stats(_export(tmp_path, {**DISAGG, "vllm:request_success": finished, **queued}))
+        assert (decode.requests, decode.queue_seconds) == (5, 1.5)

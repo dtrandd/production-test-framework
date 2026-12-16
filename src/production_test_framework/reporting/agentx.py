@@ -498,6 +498,7 @@ def report_agentx_result(
                 worker_kv_stats(agentx.artifact_dir),
                 power.worker_roles if power else None,
                 mooncake_store_stats(agentx.artifact_dir),
+                list(power.gpu_roles.values()).count("decode") if power else None,
             )
             if workload.prefix_block_tokens:
                 report_cached_ttft(reporter, agentx.artifact_dir / PROFILE_EXPORT_FILE, workload.prefix_block_tokens)

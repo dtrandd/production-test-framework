@@ -26,6 +26,8 @@ NIXL_SECONDS = "vllm:nixl_xfer_time_seconds"
 NIXL_FAILED = "vllm:nixl_num_failed_transfers"
 PROMPT_TOKENS_BY_SOURCE = "vllm:prompt_tokens_by_source"
 PREEMPTIONS = "vllm:num_preemptions"
+REQUESTS = "vllm:request_success"
+QUEUE_SECONDS = "vllm:request_queue_time_seconds"
 #: prompt_tokens_by_source's sources: found in the worker's prefix cache, pulled over its KV connector, or prefilled
 CACHE_HIT, KV_TRANSFER, COMPUTED = "local_cache_hit", "external_kv_transfer", "local_compute"
 STORE_BYTES = "vllm:mooncake_store_operation_bytes"
@@ -50,7 +52,8 @@ class WorkerKvStats:
     One worker, named by its metrics endpoint's ``host:port``: the % of its KV cache pool in use;
     its prompt tokens by where their KV cache came from; the requests it preempted for lack of KV
     cache; the NIXL transfers it made, which vLLM counts on the side that pulls the KV cache
-    (decode); and what it loaded from and saved to a Mooncake store.
+    (decode), one or more per GPU for each request; what it loaded from and saved to a Mooncake
+    store; and the requests it finished and their summed time queued.
     """
 
     endpoint: str
@@ -72,6 +75,8 @@ class WorkerKvStats:
     #: At least this many
     store_failed_loads: int = 0
     store_failed_saves: int = 0
+    requests: int = 0
+    queue_seconds: float = 0.0
 
     def _share(self, tokens: float) -> float | None:
         total = self.cached_tokens + self.transferred_tokens + self.computed_tokens
@@ -220,6 +225,7 @@ def worker_kv_stats(artifact_dir: Path) -> list[WorkerKvStats]:
     store_failed = _failed_operations(metrics.get(STORE_OPERATIONS))
     store_seconds = _by_label(metrics.get(STORE_SECONDS), "operation", "sum")
     preemptions = _by_endpoint(metrics.get(PREEMPTIONS))
+    requests, queued = _by_endpoint(metrics.get(REQUESTS)), _by_endpoint(metrics.get(QUEUE_SECONDS))
     return [
         WorkerKvStats(
             endpoint=endpoint,
@@ -240,6 +246,8 @@ def worker_kv_stats(artifact_dir: Path) -> list[WorkerKvStats]:
             store_save_seconds=store_seconds.get((endpoint, STORE_SAVE), 0.0),
             store_failed_loads=store_failed.get((endpoint, STORE_LOAD), 0),
             store_failed_saves=store_failed.get((endpoint, STORE_SAVE), 0),
+            requests=int(_total(requests.get(endpoint, []), "total")),
+            queue_seconds=_total(queued.get(endpoint, []), "sum"),
         )
         for endpoint in sorted(usage.keys() | sent.keys())
     ]
