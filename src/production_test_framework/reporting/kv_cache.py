@@ -56,7 +56,9 @@ STORE_TITLE = "Mooncake store"
 STORE_CAPTION = (
     "From the store's master; counts are what the run added. vLLM asks the store whether a block exists before "
     "it gets it, so the master's get hit rate stays near 100% and does not say how often prompts hit: the store "
-    "hit rate by role does. Writes not finished were dropped, or were still in flight when the run ended. "
+    "hit rate by role does. Writes started include those skipped because the store already had the block, or "
+    "was being sent it: usually two prefill workers saving the same block at about the same time. Writes not "
+    "finished were dropped, or were still in flight when the run ended. "
     "GB/s is over the summed time of loads or saves that may overlap. The workers' loads and saves leave out "
     "each worker's first, which starts the count."
 )
@@ -244,6 +246,7 @@ def mooncake_store_rows(store: MooncakeStoreStats, stats: Sequence[WorkerKvStats
         ["get hit rate (master)", _pct(None if store.get_hit_rate is None else 100 * store.get_hit_rate), "%"],
         ["writes started", count(store.puts_started), "keys"],
         ["writes finished", count(store.puts_ended), "keys"],
+        ["writes skipped, already in the store", count(store.puts_skipped), "keys"],
         ["writes not finished", count(store.puts_unfinished), "keys"],
     ]
     for name, moved, seconds, failed in (

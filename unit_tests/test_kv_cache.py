@@ -208,6 +208,7 @@ STORE = {
     "valid_get_nums_": {"series": [_series(MASTER, total=99.0)]},
     "master_batch_put_start_items": {"series": [_series(MASTER, total=900.0)]},
     "master_batch_put_end_items": {"series": [_series(MASTER, total=890.0)]},
+    "master_batch_put_start_object_already_exists": {"series": [_series(MASTER, total=7.0)]},
 }
 
 
@@ -224,7 +225,7 @@ class TestMooncakeStore:
             800.0,
             40.0,
         )
-        assert (store.get_hit_rate, store.puts_unfinished) == (0.99, 10.0)
+        assert (store.get_hit_rate, store.puts_skipped, store.puts_unfinished) == (0.99, 7.0, 3.0)
 
     def test_rows(self, tmp_path):
         _export(tmp_path, STORE)
@@ -233,9 +234,15 @@ class TestMooncakeStore:
             for name, value, _ in mooncake_store_rows(mooncake_store_stats(tmp_path), worker_kv_stats(tmp_path))
         }
         assert (rows["used, mean"], rows["used, max"], rows["get hit rate (master)"]) == ("20.0", "80.0", "99.0")
-        assert (rows["writes not finished"], rows["keys evicted"]) == ("10", "40")
+        assert (rows["writes skipped, already in the store"], rows["writes not finished"]) == ("7", "3")
+        assert rows["keys evicted"] == "40"
         assert (rows["loaded by workers, rate"], rows["saved by workers, rate"]) == ("2.00", "0.50")
         assert rows["loaded by workers, failed"] == "at least 1" and "saved by workers, failed" not in rows
+
+    def test_a_master_that_does_not_count_skipped_writes(self):
+        store = MooncakeStoreStats(puts_started=900, puts_ended=890)
+        rows = {name: value for name, value, _ in mooncake_store_rows(store)}
+        assert (rows["writes skipped, already in the store"], rows["writes not finished"]) == ("-", "10")
 
     def test_a_metric_the_master_lacks_is_a_dash(self):
         rows = {name: value for name, value, _ in mooncake_store_rows(MooncakeStoreStats(capacity_bytes=1e9))}

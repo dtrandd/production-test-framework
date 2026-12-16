@@ -44,6 +44,7 @@ MASTER_GETS = "total_get_nums_"
 MASTER_VALID_GETS = "valid_get_nums_"
 MASTER_PUTS_STARTED = "master_batch_put_start_items"
 MASTER_PUTS_ENDED = "master_batch_put_end_items"
+MASTER_PUTS_SKIPPED = "master_batch_put_start_object_already_exists"
 
 
 @dataclass(frozen=True)
@@ -118,6 +119,8 @@ class MooncakeStoreStats:
     valid_gets: float | None = None
     puts_started: float | None = None
     puts_ended: float | None = None
+    #: Writes started whose key the store already had
+    puts_skipped: float | None = None
 
     @property
     def get_hit_rate(self) -> float | None:
@@ -125,10 +128,10 @@ class MooncakeStoreStats:
 
     @property
     def puts_unfinished(self) -> float | None:
-        """Writes started and not ended in the run: dropped, or still in flight when it ended."""
+        """Writes started, not skipped and not ended in the run: dropped, or still in flight when it ended."""
         if self.puts_started is None or self.puts_ended is None:
             return None
-        return self.puts_started - self.puts_ended
+        return self.puts_started - self.puts_ended - (self.puts_skipped or 0)
 
 
 def _by_endpoint(metric: dict[str, Any] | None) -> dict[str, list[dict[str, Any]]]:
@@ -211,6 +214,7 @@ def mooncake_store_stats(artifact_dir: Path) -> MooncakeStoreStats | None:
         valid_gets=stat(MASTER_VALID_GETS, "total"),
         puts_started=stat(MASTER_PUTS_STARTED, "total"),
         puts_ended=stat(MASTER_PUTS_ENDED, "total"),
+        puts_skipped=stat(MASTER_PUTS_SKIPPED, "total"),
     )
 
 
