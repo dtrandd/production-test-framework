@@ -30,7 +30,9 @@ REQUESTS = "vllm:request_success"
 QUEUE_SECONDS = "vllm:request_queue_time_seconds"
 #: prompt_tokens_by_source's sources: found in the worker's prefix cache, pulled over its KV connector, or prefilled
 CACHE_HIT, KV_TRANSFER, COMPUTED = "local_cache_hit", "external_kv_transfer", "local_compute"
+CACHE_CONFIG = "vllm:cache_config_info"
 STORE_BYTES = "vllm:mooncake_store_operation_bytes"
+STORE_KEYS = "vllm:mooncake_store_operation_keys"
 STORE_OPERATIONS = "vllm:mooncake_store_operation"
 STORE_SECONDS = "vllm:mooncake_store_operation_time_seconds"
 STORE_LOAD, STORE_SAVE = "load_get", "save_put"
@@ -78,6 +80,10 @@ class WorkerKvStats:
     store_failed_saves: int = 0
     requests: int = 0
     queue_seconds: float = 0.0
+    #: The tokens its GPUs' prefix cache holds, 0 when it is off; None when the server does not say
+    cache_tokens: int | None = None
+    #: The bytes a token takes in the store from each of its GPUs, None when it saved nothing
+    store_token_bytes: float | None = None
 
     def _share(self, tokens: float) -> float | None:
         total = self.cached_tokens + self.transferred_tokens + self.computed_tokens
@@ -156,6 +162,21 @@ def _by_label(metric: dict[str, Any] | None, label: str, stat: str = "total") ->
     return found
 
 
+def _cache_blocks(metric: dict[str, Any] | None) -> dict[str, tuple[int, int]]:
+    """Each endpoint's prefix cache as ``(tokens, tokens per block)``, its engines' added up."""
+    found: dict[str, tuple[int, int]] = {}
+    for series in (metric or {}).get("series") or []:
+        endpoint = urlsplit(series.get("endpoint_url") or "").netloc
+        labels = series.get("labels") or {}
+        try:
+            block, blocks = int(labels["block_size"]), int(labels["num_gpu_blocks"])
+        except KeyError, ValueError:
+            continue
+        held = blocks * block if labels.get("enable_prefix_caching") != "False" else 0
+        found[endpoint] = found.get(endpoint, (0, 0))[0] + held, block
+    return found
+
+
 def _failed_operations(metric: dict[str, Any] | None) -> dict[tuple[str, str], int]:
     """
     Each endpoint's failed store operations, at least. vLLM adds a status's series at its first
@@ -228,6 +249,8 @@ def worker_kv_stats(artifact_dir: Path) -> list[WorkerKvStats]:
     store_bytes = _by_label(metrics.get(STORE_BYTES), "operation")
     store_failed = _failed_operations(metrics.get(STORE_OPERATIONS))
     store_seconds = _by_label(metrics.get(STORE_SECONDS), "operation", "sum")
+    store_keys = _by_label(metrics.get(STORE_KEYS), "operation")
+    caches = _cache_blocks(metrics.get(CACHE_CONFIG))
     preemptions = _by_endpoint(metrics.get(PREEMPTIONS))
     requests, queued = _by_endpoint(metrics.get(REQUESTS)), _by_endpoint(metrics.get(QUEUE_SECONDS))
     return [
@@ -252,6 +275,12 @@ def worker_kv_stats(artifact_dir: Path) -> list[WorkerKvStats]:
             store_failed_saves=store_failed.get((endpoint, STORE_SAVE), 0),
             requests=int(_total(requests.get(endpoint, []), "total")),
             queue_seconds=_total(queued.get(endpoint, []), "sum"),
+            cache_tokens=caches[endpoint][0] if endpoint in caches else None,
+            store_token_bytes=(
+                store_bytes.get((endpoint, STORE_SAVE), 0.0) / keys / caches[endpoint][1]
+                if endpoint in caches and (keys := store_keys.get((endpoint, STORE_SAVE), 0.0))
+                else None
+            ),
         )
         for endpoint in sorted(usage.keys() | sent.keys())
     ]

@@ -18,6 +18,7 @@ from production_test_framework.agentx.server_metrics import (
 from production_test_framework.reporting.kv_cache import (
     HANDOFF_TITLE,
     HIT_RATE_TITLE,
+    PREFIX_HIT_TITLE,
     STORE_TITLE,
     TRANSFER_TITLE,
     USAGE_CAPTION,
@@ -27,10 +28,12 @@ from production_test_framework.reporting.kv_cache import (
     kv_cache_usage_rows,
     kv_transfer_rows,
     mooncake_store_rows,
+    prefix_hit_rows,
     report_kv_cache,
     worker_roles,
 )
 from production_test_framework.vllm.metrics import StoreTransfers
+from production_test_framework.workload.mooncake_workload import ExpectedHitRate
 
 PREFILL = "http://node:8100/metrics"
 DECODE = "http://node:8200/metrics"
@@ -352,3 +355,64 @@ class TestRoles:
         queued = {"vllm:request_queue_time_seconds": {"series": [_series(DECODE, count=5, sum=1.5)]}}
         _, decode = worker_kv_stats(_export(tmp_path, {**DISAGG, "vllm:request_success": finished, **queued}))
         assert (decode.requests, decode.queue_seconds) == (5, 1.5)
+
+
+class TestPrefixHits:
+    @staticmethod
+    def _expected(**sizes) -> ExpectedHitRate:
+        TestPrefixHits.sizes = sizes
+        return ExpectedHitRate(1000, 500, 0) if sizes["prefill_workers"] == 1 else ExpectedHitRate(1000, 100, 50)
+
+    def _workers(self, **fields) -> list[WorkerKvStats]:
+        return [
+            WorkerKvStats(
+                f"node:810{i}",
+                cached_tokens=90,
+                transferred_tokens=20,
+                computed_tokens=890,
+                cache_tokens=2048,
+                **fields,
+            )
+            for i in (0, 1)
+        ]
+
+    def test_rows_with_a_store_sized_in_tokens_over_a_workers_gpus(self):
+        rows = prefix_hit_rows(
+            self._workers(store_token_bytes=500.0), self._expected, MooncakeStoreStats(capacity_bytes=1e7), 2
+        )
+        assert self.sizes == {"prefill_workers": 2, "gpu_cache_tokens": 2048, "store_cache_tokens": 1e4}
+        assert rows == [
+            ["expected, unlimited cache", "-", "-", "50.0"],
+            ["expected, this setup (2 x 2,048 tokens on GPU, 10,000 in the store)", "10.0", "5.0", "15.0"],
+            ["measured", "9.0", "2.0", "11.0"],
+        ]
+
+    def test_rows_without_a_store(self):
+        rows = prefix_hit_rows(self._workers(), self._expected)
+        assert rows[1] == ["expected, this setup (2 x 2,048 tokens on GPU)", "10.0", "-", "15.0"]
+        assert self.sizes["store_cache_tokens"] == 0
+
+    def test_no_row_for_a_setup_of_unknown_size(self):
+        store = MooncakeStoreStats(capacity_bytes=1e7)
+        for workers, gpus in ((self._workers(), 2), (self._workers(store_token_bytes=500.0), None)):
+            rows = prefix_hit_rows(workers, self._expected, store, gpus)
+            assert [row[0] for row in rows] == ["expected, unlimited cache", "measured"]
+        assert len(prefix_hit_rows([WorkerKvStats("node:8100", computed_tokens=1)], self._expected)) == 2
+
+    @pytest.mark.parametrize("caching, tokens", [("True", 6400), ("False", 0)])
+    def test_reads_the_cache_and_a_tokens_bytes(self, tmp_path, caching, tokens):
+        labels = {"engine": "0", "block_size": "64", "num_gpu_blocks": "100", "enable_prefix_caching": caching}
+        metrics = {
+            **STORE,
+            "vllm:cache_config_info": {"series": [{**_series(PREFILL), "labels": labels}]},
+            "vllm:mooncake_store_operation_keys": {"series": [_labelled(PREFILL, "operation", "save_put", total=1000)]},
+        }
+        prefill, decode = worker_kv_stats(_export(tmp_path, metrics))
+        assert (prefill.cache_tokens, prefill.store_token_bytes) == (tokens, 6e9 / 1000 / 64)
+        assert (decode.cache_tokens, decode.store_token_bytes) == (None, None)
+
+    def test_the_report_leaves_out_decode(self, tmp_path):
+        reporter = MagicMock()
+        report_kv_cache(reporter, worker_kv_stats(_export(tmp_path, DISAGG)), expected_hits=self._expected)
+        (table,) = [c for c in reporter.table.call_args_list if c.kwargs["title"] == PREFIX_HIT_TITLE]
+        assert table.args[1][-1] == ["measured", "25.0", "-", "25.0"]

@@ -7,7 +7,8 @@ metric it produced, and its plots, titled with the workload's name.
 
 import base64
 import html
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections import Counter
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ from ..agentx.power import PowerSummary
 from ..agentx.server_metrics import mooncake_store_stats, worker_kv_stats
 from ..vllm.metrics import StoreTransfers
 from ..workload.agentx_workload import AgentxResult, AgentxWorkload
+from ..workload.mooncake_workload import ExpectedHitRate
 from ..workload.workload import WorkloadResult
 from .cached_tokens import report_cached_ttft
 from .charts import latency_percentile_figure, scatter_figure
@@ -478,6 +480,7 @@ def report_agentx_result(
     power: PowerSummary | None = None,
     run_label: str = "this run",
     store_transfers: Sequence[StoreTransfers] | None = None,
+    expected_hits: Callable[..., ExpectedHitRate] | None = None,
 ) -> None:
     """
     Write *result* into *reporter*: the result tables, power and KV cache use, then the figures.
@@ -485,7 +488,8 @@ def report_agentx_result(
     With *economics*, adds the InferenceX cost and power metrics, charted against each x-axis
     with one point per *history* run, ``(label, scored aggregate)``, besides this one, labelled
     *run_label*. *store_transfers* is what each worker moved to and from a Mooncake store in the run;
-    without it, the store's table uses aiperf's counts.
+    without it, the store's table uses aiperf's counts. *expected_hits* estimates the prefix cache hit
+    rate of the requests replayed for given cache sizes.
     """
     name = workload.workload_name
     match result.result:
@@ -501,8 +505,9 @@ def report_agentx_result(
                 worker_kv_stats(agentx.artifact_dir),
                 power.worker_roles if power else None,
                 mooncake_store_stats(agentx.artifact_dir),
-                list(power.gpu_roles.values()).count("decode") if power else None,
+                Counter(power.gpu_roles.values()) if power else None,
                 store_transfers,
+                expected_hits,
             )
             if workload.prefix_block_tokens:
                 report_cached_ttft(reporter, agentx.artifact_dir / PROFILE_EXPORT_FILE, workload.prefix_block_tokens)

@@ -10,14 +10,20 @@ They hold no text and no sessions.
 :class:`MooncakeTrace` fetches one trace once, at a pinned commit, and checks its SHA-256.
 :class:`MooncakeWorkload` replays it at its recorded timestamps with aiperf's ``mooncake_trace``
 loader, which synthesizes prompts that share prefixes as the hash ids say, and scores the run as
-AgentX's. :func:`trace_window` counts what a window of it replays on a server, and the share of
-its prefix blocks a cache could hit.
+AgentX's. :func:`trace_window` counts what a window of it replays on a server, and
+:func:`expected_hit_rate` estimates the share of those prompts' tokens that prefill workers with GPU
+caches and a Mooncake store of given sizes hit.
 """
 
+import itertools
 import json
+from collections import OrderedDict
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
+from production_test_framework.vllm.mooncake_store import EVICTION_RATIO, HIGH_WATERMARK
 from production_test_framework.workload.agentx_workload import AgentxWorkload
 from production_test_framework.workload.session_trace import (
     TraceInstallError,
@@ -36,7 +42,9 @@ __all__ = [
     "MooncakeInstallError",
     "MooncakeTrace",
     "MooncakeWorkload",
+    "ExpectedHitRate",
     "TraceWindow",
+    "expected_hit_rate",
     "trace_window",
 ]
 
@@ -50,6 +58,9 @@ MOONCAKE_TRACES = {
 }
 DEFAULT_MOONCAKE_TRACE = "conversation"
 DEFAULT_MOONCAKE_HOME = Path("~/.cache/mooncake-trace").expanduser()
+
+#: The tokens of one of a trace's ``hash_ids``
+BLOCK_TOKENS = 512
 
 
 class MooncakeInstallError(TraceInstallError):
@@ -112,53 +123,138 @@ class MooncakeTrace:
 
 @dataclass
 class TraceWindow:
-    """
-    The requests of a trace that arrive in a window, and those of them a server takes; and of the
-    prefix blocks those send, how many an unbounded prefix cache would hit.
-    """
+    """The requests of a trace that arrive in a window, and those of them a server takes."""
 
     requests: int = 0
     replayed: int = 0
     span_s: float = 0.0
-    hit_blocks: int = 0
-    total_blocks: int = 0
 
-    @property
-    def prefix_hit_rate(self) -> float | None:
-        return self.hit_blocks / self.total_blocks if self.total_blocks else None
+
+def _requests(trace: Path) -> Iterator[dict[str, Any]]:
+    with trace.open(encoding="utf-8") as lines:
+        for line in lines:
+            if line.strip():
+                yield json.loads(line)
+
+
+def _arrives(request: dict[str, Any], start_ms: int, end_ms: int | None) -> bool:
+    timestamp = int(request["timestamp"])
+    return timestamp >= start_ms and (end_ms is None or timestamp <= end_ms)
+
+
+def _fits(request: dict[str, Any], max_isl: int | None) -> bool:
+    return max_isl is None or int(request["input_length"]) <= max_isl
 
 
 def trace_window(trace: Path, start_ms: int = 0, end_ms: int | None = None, max_isl: int | None = None) -> TraceWindow:
     """
     Count the requests of *trace* that arrive from *start_ms* to *end_ms*, inclusive, and those of
     them with ``input_length`` at most *max_isl*, the ones aiperf replays. *span_s* is when the
-    last request of the trace arrives. A replayed request hits the blocks its prompt starts with that
-    an earlier replayed request sent, as aiperf counts its theoretical prefix cache hits for the
-    traces it can. Raises OSError or ValueError for an unreadable trace.
+    last request of the trace arrives. Raises OSError or ValueError for an unreadable trace.
     """
     window = TraceWindow()
-    seen: set[int] = set()
-    with trace.open(encoding="utf-8") as lines:
-        for line in lines:
-            if not line.strip():
-                continue
-            request = json.loads(line)
-            timestamp = int(request["timestamp"])
-            window.span_s = max(window.span_s, timestamp / 1000)
-            if timestamp < start_ms or (end_ms is not None and timestamp > end_ms):
-                continue
+    for request in _requests(trace):
+        window.span_s = max(window.span_s, int(request["timestamp"]) / 1000)
+        if _arrives(request, start_ms, end_ms):
             window.requests += 1
-            if max_isl is not None and int(request["input_length"]) > max_isl:
-                continue
-            window.replayed += 1
-            blocks = request.get("hash_ids") or []
-            window.total_blocks += len(blocks)
-            for block in blocks:
-                if block not in seen:
-                    break
-                window.hit_blocks += 1
-            seen.update(blocks)
+            window.replayed += _fits(request, max_isl)
     return window
+
+
+@dataclass
+class ExpectedHitRate:
+    """The prompt tokens of a replay, and those found in the prefill workers' GPU caches and in the Mooncake store."""
+
+    prompt_tokens: int = 0
+    gpu_tokens: int = 0
+    store_tokens: int = 0
+
+    @property
+    def gpu(self) -> float | None:
+        return self._share(self.gpu_tokens)
+
+    @property
+    def store(self) -> float | None:
+        """Of all the prompt tokens, as :attr:`gpu`, so the two add up to :attr:`total`."""
+        return self._share(self.store_tokens)
+
+    @property
+    def total(self) -> float | None:
+        return self._share(self.gpu_tokens + self.store_tokens)
+
+    def _share(self, tokens: int) -> float | None:
+        return tokens / self.prompt_tokens if self.prompt_tokens else None
+
+
+class _LruBlocks:
+    """The blocks a cache holds: above *limit* blocks it evicts the least recently used, down to *keep*."""
+
+    def __init__(self, limit: float, keep: float | None = None) -> None:
+        self.limit = limit
+        self.keep = limit if keep is None else keep
+        self.blocks: OrderedDict[int, None] = OrderedDict()
+
+    def leading(self, blocks: list[int], start: int = 0) -> int:
+        """Where the blocks held in a row from *start* end in *blocks*."""
+        end = start
+        while end < len(blocks) and blocks[end] in self.blocks:
+            end += 1
+        return end
+
+    def add(self, blocks: Iterable[int]) -> None:
+        for block in blocks:
+            self.blocks[block] = None
+            self.blocks.move_to_end(block)
+        if len(self.blocks) > self.limit:
+            while len(self.blocks) > self.keep:
+                self.blocks.popitem(last=False)
+
+
+def expected_hit_rate(
+    trace: Path,
+    start_ms: int = 0,
+    end_ms: int | None = None,
+    max_isl: int | None = None,
+    *,
+    prefill_workers: int,
+    gpu_cache_tokens: float,
+    store_cache_tokens: float = 0,
+) -> ExpectedHitRate:
+    """
+    Estimate the prefix cache hit rate of the requests :func:`trace_window` counts as replayed, on
+    *prefill_workers* behind a round robin router. Each worker's GPUs hold *gpu_cache_tokens*, and
+    the Mooncake store the workers share *store_cache_tokens*, its whole capacity: 0 for no store.
+    ``math.inf`` is no limit.
+
+    A request looks for the blocks its prompt starts with in its worker's cache, then in the store for
+    the rest, and leaves all of its blocks in both. Both evict the least recently used blocks. It leaves
+    out time: that a busy server starts requests before earlier ones are saved, and that the store keeps
+    the blocks read in the last lease. Raises OSError or ValueError for an unreadable trace, and
+    ValueError for no prefill worker or a negative size.
+    """
+    if prefill_workers < 1 or gpu_cache_tokens < 0 or store_cache_tokens < 0:
+        raise ValueError("expected_hit_rate needs at least 1 prefill worker, and no negative cache size")
+    gpus = itertools.cycle([_LruBlocks(gpu_cache_tokens / BLOCK_TOKENS) for _ in range(prefill_workers)])
+    limit = HIGH_WATERMARK * store_cache_tokens / BLOCK_TOKENS
+    store = _LruBlocks(limit, keep=limit * (1 - EVICTION_RATIO))
+    rate = ExpectedHitRate()
+    for request in _requests(trace):
+        if not (_arrives(request, start_ms, end_ms) and _fits(request, max_isl)):
+            continue
+        length = int(request["input_length"])
+        gpu = next(gpus)
+        blocks = request.get("hash_ids") or []
+        in_gpu = gpu.leading(blocks)
+        in_store = store.leading(blocks, in_gpu)
+        # The last block is seldom full, and vLLM always computes a prompt's last token
+        gpu_tokens, cached_tokens = (max(0, min(n * BLOCK_TOKENS, length - 1)) for n in (in_gpu, in_store))
+        rate.prompt_tokens += length
+        rate.gpu_tokens += gpu_tokens
+        rate.store_tokens += cached_tokens - gpu_tokens
+        # vLLM evicts a prompt's last blocks before its first; the store, the first it was sent
+        gpu.add(reversed(blocks))
+        store.add(blocks)
+    return rate
 
 
 class MooncakeWorkload(AgentxWorkload):
@@ -169,4 +265,4 @@ class MooncakeWorkload(AgentxWorkload):
 
     workload_name = "Mooncake"
     has_sessions = False
-    prefix_block_tokens = 512
+    prefix_block_tokens = BLOCK_TOKENS

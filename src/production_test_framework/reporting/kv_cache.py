@@ -5,10 +5,13 @@ Report each vLLM worker's KV cache usage, where its prompt tokens came from and 
 NIXL KV cache transfers, and the Mooncake store the workers share if any, during a run.
 """
 
-from collections.abc import Mapping, Sequence
+import math
+import statistics
+from collections.abc import Callable, Mapping, Sequence
 
 from ..agentx.server_metrics import MooncakeStoreStats, WorkerKvStats
 from ..vllm.metrics import StoreTransfers
+from ..workload.mooncake_workload import ExpectedHitRate
 from .formatting import format_number
 
 __all__ = [
@@ -17,6 +20,7 @@ __all__ = [
     "kv_cache_usage_rows",
     "kv_transfer_rows",
     "mooncake_store_rows",
+    "prefix_hit_rows",
     "report_kv_cache",
     "worker_roles",
 ]
@@ -41,6 +45,17 @@ HIT_RATE_CAPTION = (
     "Shares of each role's prompt tokens. The store hit rate is the share of the tokens a prefill worker did "
     "not have in its own prefix cache that the Mooncake store had. On decode the KV cache comes from prefill, "
     "so it is the P to D handoff and not a cache hit."
+)
+
+PREFIX_HIT_TITLE = "Prefix cache hit rate, expected and measured"
+PREFIX_HIT_CAPTION = (
+    "Shares of all the prompt tokens of the prefill workers, or of the server when aggregated, so the store's "
+    "share is lower than the store hit rate by role, which leaves out what the GPU cache had. An unlimited cache "
+    "keeps every block of the replay in one place. This setup replays the same requests through caches of the "
+    "run's sizes: each worker's own GPU cache, behind a round robin router, and the store they share, both "
+    "dropping the least recently used blocks, the store at Mooncake's default 90% of its capacity. It leaves out "
+    "time: a busy server starts requests before the blocks they share are cached, which lowers the hit rate or "
+    "moves hits from the GPU cache to the store."
 )
 
 HANDOFF_TITLE = "P to D handoff"
@@ -168,6 +183,45 @@ def hit_rate_rows(stats: Sequence[WorkerKvStats], roles: Mapping[str, str], stor
     return rows
 
 
+def prefix_hit_rows(
+    stats: Sequence[WorkerKvStats],
+    expected: Callable[..., ExpectedHitRate],
+    store: MooncakeStoreStats | None = None,
+    gpus_per_worker: int | None = None,
+) -> list[list[str]]:
+    """
+    ``(case, GPU cache %, store %, total %)`` of the prompt tokens of *stats*, the workers that
+    prefill: what *expected*, :func:`expected_hit_rate` of the requests replayed, gives for an
+    unlimited cache and for the workers' and *store*'s sizes, then what was measured. Without the
+    sizes there is no row for them.
+    """
+
+    def row(name: str, gpu: float | None, stored: float | None, total: float | None) -> list[str]:
+        cells = (gpu, stored if store is not None else None, total)
+        return [name, *(_pct(None if value is None else 100 * value) for value in cells)]
+
+    unlimited = expected(prefill_workers=1, gpu_cache_tokens=math.inf)
+    rows = [row("expected, unlimited cache", None, None, unlimited.total)]
+    caches = [w.cache_tokens for w in stats if w.cache_tokens is not None]
+    token_bytes = [w.store_token_bytes for w in stats if w.store_token_bytes]
+    store_tokens: float | None = 0
+    if store is not None:
+        sized = store.capacity_bytes and token_bytes and gpus_per_worker
+        store_tokens = store.capacity_bytes / (statistics.mean(token_bytes) * gpus_per_worker) if sized else None
+    if caches and len(caches) == len(stats) and store_tokens is not None:
+        setup = expected(
+            prefill_workers=len(stats), gpu_cache_tokens=statistics.mean(caches), store_cache_tokens=store_tokens
+        )
+        sizes = f"{len(stats)} x {statistics.mean(caches):,.0f} tokens on GPU"
+        if store is not None:
+            sizes += f", {store_tokens:,.0f} in the store"
+        rows.append(row(f"expected, this setup ({sizes})", setup.gpu, setup.store, setup.total))
+    cached, stored = sum(w.cached_tokens for w in stats), sum(w.transferred_tokens for w in stats)
+    if total := cached + stored + sum(w.computed_tokens for w in stats):
+        rows.append(row("measured", cached / total, stored / total, (cached + stored) / total))
+    return rows
+
+
 def _count(value: float) -> str:
     return f"{value:,.2f}".rstrip("0").rstrip(".")
 
@@ -279,16 +333,19 @@ def report_kv_cache(
     stats: Sequence[WorkerKvStats],
     roles: Mapping[str, str] | None = None,
     store: MooncakeStoreStats | None = None,
-    decode_gpus: int | None = None,
+    role_gpus: Mapping[str, int] | None = None,
     store_transfers: Sequence[StoreTransfers] | None = None,
+    expected_hits: Callable[..., ExpectedHitRate] | None = None,
 ) -> None:
     """
     The KV cache usage table; for a disaggregated run, the hit rate by role, the transfers and the P
-    to D handoff across its *decode_gpus*; and a Mooncake *store*'s. Nothing without *stats* or *store*.
+    to D handoff; and a Mooncake *store*'s. Nothing without *stats* or *store*.
     *roles* maps a worker's ``host:port`` to its role, shown in its own column when the run is
     disaggregated; see :func:`worker_roles` for those it leaves out. *store_transfers* is what the
-    workers loaded and saved, where it was read before and after the run.
+    workers loaded and saved, where it was read before and after the run. *role_gpus* is how many GPUs
+    each role has in all. *expected_hits* adds the prefix cache hit rate it expects; see :func:`prefix_hit_rows`.
     """
+    role_gpus = role_gpus or {}
     roles = worker_roles(stats, roles)
     worker = ["role", "worker"] if roles else ["worker"]
     if usage := kv_cache_usage_rows(stats, roles):
@@ -305,6 +362,15 @@ def report_kv_cache(
             title=HIT_RATE_TITLE,
         )
         reporter.note(HIT_RATE_CAPTION)
+    prefill = [w for w in stats if roles.get(w.endpoint) != "decode"]
+    if expected_hits is not None and prefill:
+        gpus = role_gpus.get("prefill" if roles else "server", 0) // len(prefill)
+        reporter.table(
+            ["", "GPU cache %", "Mooncake store %", "total %"],
+            prefix_hit_rows(prefill, expected_hits, store, gpus or None),
+            title=PREFIX_HIT_TITLE,
+        )
+        reporter.note(PREFIX_HIT_CAPTION)
     if transfers := kv_transfer_rows(stats, roles):
         reporter.table(
             [*worker, "transfers", "GB moved", "summed transfer time (s)", "GB/s per transfer", "failed"],
@@ -312,7 +378,7 @@ def report_kv_cache(
             title=TRANSFER_TITLE,
         )
         reporter.note(TRANSFER_CAPTION)
-    if handoff := handoff_rows(stats, roles, decode_gpus):
+    if handoff := handoff_rows(stats, roles, role_gpus.get("decode")):
         reporter.table(["measure", "all decode GPUs", "per decode GPU", "per request"], handoff, title=HANDOFF_TITLE)
         reporter.note(HANDOFF_CAPTION)
     if store is None:

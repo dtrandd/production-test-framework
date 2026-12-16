@@ -5,6 +5,7 @@
 
 import hashlib
 import json
+import math
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -84,19 +85,74 @@ class TestTraceWindow:
         window = mooncake_workload.trace_window(_source(tmp_path), start_ms=1000, end_ms=2000, max_isl=8000)
         assert (window.requests, window.replayed, window.span_s) == (2, 1, 3.0)
 
-    def test_counts_the_leading_blocks_an_earlier_replayed_request_sent(self, tmp_path):
+
+class TestExpectedHitRate:
+    """Prompts of whole 512-token blocks, each block's id a number; vLLM computes a prompt's last token."""
+
+    @staticmethod
+    def _rate(tmp_path, *prompts, **sizes):
         requests = [
-            {"timestamp": 0, "input_length": 1000, "hash_ids": [0, 1]},
-            {"timestamp": 1, "input_length": 9000, "hash_ids": [7]},
-            {"timestamp": 2, "input_length": 1500, "hash_ids": [0, 1, 2]},
-            {"timestamp": 3, "input_length": 1500, "hash_ids": [7, 0, 1]},
+            {"timestamp": n, "input_length": 512 * len(blocks) + 1, "hash_ids": blocks}
+            for n, blocks in enumerate(prompts)
         ]
         source = _source(tmp_path, "".join(json.dumps(request) + "\n" for request in requests).encode())
-        window = mooncake_workload.trace_window(source, max_isl=8000)
-        assert (window.hit_blocks, window.total_blocks, window.prefix_hit_rate) == (2, 8, 0.25)
+        rate = mooncake_workload.expected_hit_rate(
+            source, **{"prefill_workers": 1, "gpu_cache_tokens": math.inf, **sizes}
+        )
+        return rate.gpu_tokens // 512, rate.store_tokens // 512
 
-    def test_no_blocks_have_no_hit_rate(self):
-        assert mooncake_workload.TraceWindow().prefix_hit_rate is None
+    def test_one_unlimited_cache_hits_the_leading_blocks_an_earlier_request_sent(self, tmp_path):
+        assert self._rate(tmp_path, [0, 1], [7], [0, 1, 2], [7, 0, 1], [0, 3, 2]) == (6, 0)
+
+    def test_workers_take_turns_and_share_only_the_store(self, tmp_path):
+        prompts = ([0, 1], [0, 1], [0, 1, 2], [0, 1, 2])
+        assert self._rate(tmp_path, *prompts, prefill_workers=2) == (4, 0)
+        assert self._rate(tmp_path, *prompts, prefill_workers=2, store_cache_tokens=math.inf) == (4, 3)
+
+    def test_a_full_gpu_evicts_the_least_recently_used_and_a_prompts_end_first(self, tmp_path):
+        prompts = ([0, 1], [2], [0, 1])
+        assert self._rate(tmp_path, *prompts, gpu_cache_tokens=3 * 512) == (2, 0)
+        assert self._rate(tmp_path, *prompts, gpu_cache_tokens=2 * 512) == (1, 0)
+        assert self._rate(tmp_path, *prompts, gpu_cache_tokens=2 * 512, store_cache_tokens=math.inf) == (1, 1)
+
+    def test_the_store_evicts_the_oldest_5_percent_above_its_high_watermark(self, tmp_path):
+        full = [[block] for block in range(90)]  # a store of 100 blocks takes 90, then keeps 85 of 91
+        sizes = {"gpu_cache_tokens": 0, "store_cache_tokens": 100 * 512}
+        assert self._rate(tmp_path, *full, [0], **sizes) == (0, 1)
+        assert self._rate(tmp_path, *full, [90], [5], **sizes) == (0, 0)
+        assert self._rate(tmp_path, *full, [90], [6], **sizes) == (0, 1)
+
+    def test_the_shares_are_of_all_prompt_tokens_and_add_up(self, tmp_path):
+        source = _source(
+            tmp_path,
+            b"""{"timestamp": 0, "input_length": 600, "hash_ids": [0, 1]}
+            {"timestamp": 1, "input_length": 600, "hash_ids": [0, 1]}""",
+        )
+        rate = mooncake_workload.expected_hit_rate(
+            source, prefill_workers=1, gpu_cache_tokens=512, store_cache_tokens=math.inf
+        )
+        assert (rate.prompt_tokens, rate.gpu_tokens, rate.store_tokens) == (1200, 512, 87)
+        assert rate.gpu + rate.store == pytest.approx(rate.total) == pytest.approx(599 / 1200)
+
+    def test_counts_the_requests_the_window_does(self, tmp_path):
+        requests = [
+            {"timestamp": n, "input_length": length, "hash_ids": [0, 1]}
+            for n, length in enumerate((1025, 1026, 9000, 1027, 1028))
+        ]
+        source = _source(tmp_path, "".join(json.dumps(request) + "\n" for request in requests).encode())
+        window = {"start_ms": 1, "end_ms": 3, "max_isl": 8000}
+        rate = mooncake_workload.expected_hit_rate(source, **window, prefill_workers=1, gpu_cache_tokens=math.inf)
+        assert (rate.prompt_tokens, rate.gpu_tokens) == (1026 + 1027, 1024)
+        assert mooncake_workload.trace_window(source, **window).replayed == 2
+
+    def test_no_requests_have_no_hit_rate(self):
+        rate = mooncake_workload.ExpectedHitRate()
+        assert (rate.gpu, rate.store, rate.total) == (None, None, None)
+
+    @pytest.mark.parametrize("size", [{"prefill_workers": 0}, {"gpu_cache_tokens": -1}, {"store_cache_tokens": -1}])
+    def test_rejects_sizes_that_cannot_be(self, tmp_path, size):
+        with pytest.raises(ValueError, match="at least 1 prefill worker"):
+            self._rate(tmp_path, [0], **size)
 
 
 def test_the_workload_reports_no_sessions():

@@ -33,6 +33,9 @@ PROBE_TIMEOUT = 5
 #: How long a block checked for stays readable. The master's default, 10 s, can be shorter than a long
 #: prompt's load over TCP, and vLLM fails a request whose load outlasts it.
 LEASE_MS = 60_000
+#: The master's defaults: above this share of its capacity it evicts down to this share less of its keys
+HIGH_WATERMARK = 0.9
+EVICTION_RATIO = 0.05
 
 STORE_CONNECTOR = "MooncakeStoreConnector"
 CONFIG_PATH = "/tmp/mooncake.json"
