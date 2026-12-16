@@ -7,9 +7,10 @@ from unittest.mock import patch
 
 import pytest
 
+from production_test_framework.host import Host
 from production_test_framework.ssh import CommandResult
 from production_test_framework.vllm import server
-from production_test_framework.vllm.mooncake_store import MooncakeStore
+from production_test_framework.vllm.mooncake_store import MooncakeStore, rdma_devices
 from production_test_framework.vllm.server import (
     AMD,
     NVIDIA,
@@ -267,13 +268,15 @@ class TestDeployment:
         assert '"global_segment_size": "32GB"' in prefill[-1] and '"device_name": "mlx5_0"' in prefill[-1]
         assert prefill[-1].index("NixlConnector") < prefill[-1].index("MooncakeStoreConnector")
         assert "MooncakeStoreConnector" not in decode[-1] and "NixlConnector" in decode[-1]
+        assert "/dev/infiniband" in prefill and "memlock=-1" in prefill and "/dev/infiniband" not in decode
 
     def test_an_aggregated_server_uses_the_store_alone(self, tmp_path):
         host = FakeHost()
         with patch.object(server, "master_answers", side_effect=[False, True, True]):
             _deployment(host, aggregated_workers(8080, 1), log_dir=tmp_path, store=MooncakeStore()).start()
-        command = host.docker_runs()[1][-1]
-        assert "MooncakeStoreConnector" in command and "MultiConnector" not in command
+        worker = host.docker_runs()[1]
+        assert "MooncakeStoreConnector" in worker[-1] and "MultiConnector" not in worker[-1]
+        assert "/dev/infiniband" not in worker
 
     def test_a_store_already_running_is_not_replaced(self, tmp_path):
         with (
@@ -330,3 +333,21 @@ class TestDeployment:
         with pytest.raises(VllmError, match=r"exited; its log is .*\.log\.\nvLLM had 4\.46 GiB") as raised:
             _deployment(host, aggregated_workers(8080, 1), log_dir=tmp_path, startup_timeout=0.1).start()
         assert "max_model_len: 64976" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("ports", "devices"),
+    [
+        ("", []),
+        ("mlx5_0 1: DOWN 400 Gb/sec (4X NDR)", []),
+        (
+            "mlx5_1 4: ACTIVE 400 Gb/sec (4X NDR)\nmlx5_0 4: ACTIVE 400 Gb/sec (4X NDR)\n"
+            "mlx5_2 4: ACTIVE 25 Gb/sec (1X EDR)\nmlx5_3 1: DOWN 800 Gb/sec (4X XDR)",
+            ["mlx5_0", "mlx5_1"],
+        ),
+    ],
+)
+def test_rdma_devices_are_the_fastest_with_a_link(ports, devices):
+    host = Host()
+    with patch.object(host, "shell", return_value=CommandResult(0, ports, "")):
+        assert rdma_devices(host) == devices

@@ -6,13 +6,23 @@ vLLM workers share: how vLLM is started with one, and whether a master is runnin
 """
 
 import json
+import re
 import shlex
 from dataclasses import dataclass
 from typing import Any
 
 import requests
 
-__all__ = ["MASTER_METRICS_PORT", "MASTER_RPC_PORT", "MooncakeStore", "master_answers", "master_metrics_url"]
+from ..host import Host
+
+__all__ = [
+    "MASTER_METRICS_PORT",
+    "MASTER_RPC_PORT",
+    "MooncakeStore",
+    "master_answers",
+    "master_metrics_url",
+    "rdma_devices",
+]
 
 MASTER_RPC_PORT = 50051
 MASTER_METRICS_PORT = 9003
@@ -26,6 +36,12 @@ LEASE_MS = 60_000
 
 STORE_CONNECTOR = "MooncakeStoreConnector"
 CONFIG_PATH = "/tmp/mooncake.json"
+
+#: One "device state rate" line per port, such as "mlx5_0 4: ACTIVE 400 Gb/sec (4X NDR)"
+RDMA_PORTS = (
+    'for p in /sys/class/infiniband/*/ports/*; do [ -e "$p" ] || continue; d=${p%/ports/*}; '
+    'echo "${d##*/} $(cat "$p/state") $(cat "$p/rate")"; done'
+)
 
 
 def master_metrics_url(hostname: str, port: int = MASTER_METRICS_PORT) -> str:
@@ -41,12 +57,22 @@ def master_answers(metrics_url: str) -> bool:
     return response.ok and MASTER_CAPACITY in response.text
 
 
+def rdma_devices(host: Host) -> list[str]:
+    """*host*'s RDMA devices with a link up, only the fastest when their speeds differ."""
+    rates: dict[str, float] = {}
+    for line in host.shell(RDMA_PORTS).stdout.splitlines():
+        if port := re.match(r"(\S+) \d+: ACTIVE ([\d.]+) Gb/sec", line):
+            rates[port[1]] = max(float(port[2]), rates.get(port[1], 0))
+    return sorted(device for device, rate in rates.items() if rate == max(rates.values()))
+
+
 @dataclass(frozen=True)
 class MooncakeStore:
     """
     The store a deployment starts: a master, and *segment_size* of host memory from each GPU of
     the workers that use it. Those are the prefill workers, or every worker when aggregated;
     decode workers get their KV cache from prefill alone. Needs a vLLM with MooncakeStoreConnector.
+    *device_name* is the RDMA devices used, separated by commas.
     """
 
     segment_size: str = "16GB"
@@ -67,6 +93,12 @@ class MooncakeStore:
     def worker_env(self) -> dict[str, str]:
         # Without a fixed seed each worker hashes the same prefix to its own keys.
         return {"MOONCAKE_CONFIG_PATH": CONFIG_PATH, "PYTHONHASHSEED": "0"}
+
+    def worker_flags(self) -> list[str]:
+        """The ``docker run`` flags for RDMA. Without the devices Mooncake falls back to TCP with only a warning."""
+        if self.protocol != "rdma":
+            return []
+        return ["--device", "/dev/infiniband", "--cap-add", "IPC_LOCK", "--ulimit", "memlock=-1"]
 
     def worker_command(self, argv: list[str]) -> str:
         """The shell command that writes the store's config in the container, then runs *argv*."""

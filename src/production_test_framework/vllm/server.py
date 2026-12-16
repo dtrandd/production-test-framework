@@ -545,6 +545,7 @@ class VllmDeployment:
             if store:
                 transfer = store.transfer_config(transfer)
                 flags += [flag for key, value in store.worker_env().items() for flag in ("--env", f"{key}={value}")]
+                flags += store.worker_flags()
             if transfer:
                 argv += ["--kv-transfer-config", json.dumps(transfer)]
             if self.disaggregated:
