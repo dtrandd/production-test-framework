@@ -14,6 +14,7 @@ from typing import Any
 from ..agentx.gpu_economics import ECONOMICS_METRICS, SYSTEM_QUERY, X_AXIS_METRICS, EconomicsInputs, economics_metrics
 from ..agentx.power import PowerSummary
 from ..agentx.server_metrics import mooncake_store_stats, worker_kv_stats
+from ..vllm.metrics import StoreTransfers
 from ..workload.agentx_workload import AgentxResult, AgentxWorkload
 from ..workload.workload import WorkloadResult
 from .cached_tokens import report_cached_ttft
@@ -476,13 +477,15 @@ def report_agentx_result(
     history: Sequence[tuple[str, Mapping[str, Any]]] = (),
     power: PowerSummary | None = None,
     run_label: str = "this run",
+    store_transfers: Sequence[StoreTransfers] | None = None,
 ) -> None:
     """
     Write *result* into *reporter*: the result tables, power and KV cache use, then the figures.
 
     With *economics*, adds the InferenceX cost and power metrics, charted against each x-axis
     with one point per *history* run, ``(label, scored aggregate)``, besides this one, labelled
-    *run_label*.
+    *run_label*. *store_transfers* is what each worker moved to and from a Mooncake store in the run;
+    without it, the store's table uses aiperf's counts.
     """
     name = workload.workload_name
     match result.result:
@@ -499,6 +502,7 @@ def report_agentx_result(
                 power.worker_roles if power else None,
                 mooncake_store_stats(agentx.artifact_dir),
                 list(power.gpu_roles.values()).count("decode") if power else None,
+                store_transfers,
             )
             if workload.prefix_block_tokens:
                 report_cached_ttft(reporter, agentx.artifact_dir / PROFILE_EXPORT_FILE, workload.prefix_block_tokens)

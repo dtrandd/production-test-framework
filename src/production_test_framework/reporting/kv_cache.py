@@ -8,6 +8,7 @@ NIXL KV cache transfers, and the Mooncake store the workers share if any, during
 from collections.abc import Mapping, Sequence
 
 from ..agentx.server_metrics import MooncakeStoreStats, WorkerKvStats
+from ..vllm.metrics import StoreTransfers
 from .formatting import format_number
 
 __all__ = [
@@ -59,9 +60,10 @@ STORE_CAPTION = (
     "hit rate by role does. Writes started include those skipped because the store already had the block, or "
     "was being sent it: usually two prefill workers saving the same block at about the same time. Writes not "
     "finished were dropped, or were still in flight when the run ended. "
-    "GB/s is over the summed time of loads or saves that may overlap. The workers' loads and saves leave out "
-    "each worker's first, which starts the count."
+    "GB/s is over the summed time of loads or saves that may overlap. What workers saved includes the blocks "
+    "skipped."
 )
+STORE_FIRST_CAPTION = " The workers' loads and saves leave out each worker's first, which starts the count."
 
 
 def _pct(value: float | None) -> str:
@@ -220,8 +222,16 @@ def handoff_rows(
     ]
 
 
-def mooncake_store_rows(store: MooncakeStoreStats, stats: Sequence[WorkerKvStats] = ()) -> list[list[str]]:
-    """*store*'s figures, then what *stats*' workers loaded and saved, as ``(measure, value, unit)``."""
+def mooncake_store_rows(
+    store: MooncakeStoreStats,
+    stats: Sequence[WorkerKvStats] = (),
+    transfers: Sequence[StoreTransfers] | None = None,
+) -> list[list[str]]:
+    """
+    *store*'s figures, then what the workers loaded and saved, as ``(measure, value, unit)``: from
+    *transfers*, which is exact, else from *stats*.
+    """
+    workers = stats if transfers is None else transfers
 
     def count(value: float | None) -> str:
         return "-" if value is None else format_number(value, ",.0f")
@@ -253,10 +263,13 @@ def mooncake_store_rows(store: MooncakeStoreStats, stats: Sequence[WorkerKvStats
         ("loaded by workers", "store_loaded_bytes", "store_load_seconds", "store_failed_loads"),
         ("saved by workers", "store_saved_bytes", "store_save_seconds", "store_failed_saves"),
     ):
-        total, spent = sum(getattr(w, moved) for w in stats), sum(getattr(w, seconds) for w in stats)
+        total, spent = sum(getattr(w, moved) for w in workers), sum(getattr(w, seconds) for w in workers)
         if spent > 0:
             rows += [[name, f"{total / 1e9:,.1f}", "GB"], [f"{name}, rate", f"{total / spent / 1e9:.2f}", "GB/s"]]
-        if failures := sum(getattr(w, failed) for w in stats):
+        failures = sum(getattr(w, failed) for w in workers)
+        if transfers is not None:
+            rows.append([f"{name}, failed", f"{failures:,}", "operations"])
+        elif failures:
             rows.append([f"{name}, failed", f"at least {failures:,}", "operations"])
     return rows
 
@@ -267,12 +280,14 @@ def report_kv_cache(
     roles: Mapping[str, str] | None = None,
     store: MooncakeStoreStats | None = None,
     decode_gpus: int | None = None,
+    store_transfers: Sequence[StoreTransfers] | None = None,
 ) -> None:
     """
     The KV cache usage table; for a disaggregated run, the hit rate by role, the transfers and the P
     to D handoff across its *decode_gpus*; and a Mooncake *store*'s. Nothing without *stats* or *store*.
     *roles* maps a worker's ``host:port`` to its role, shown in its own column when the run is
-    disaggregated; see :func:`worker_roles` for those it leaves out.
+    disaggregated; see :func:`worker_roles` for those it leaves out. *store_transfers* is what the
+    workers loaded and saved, where it was read before and after the run.
     """
     roles = worker_roles(stats, roles)
     worker = ["role", "worker"] if roles else ["worker"]
@@ -302,5 +317,6 @@ def report_kv_cache(
         reporter.note(HANDOFF_CAPTION)
     if store is None:
         return
-    reporter.table(["measure", "value", "unit"], mooncake_store_rows(store, stats), title=STORE_TITLE, left={2})
-    reporter.note(STORE_CAPTION)
+    rows = mooncake_store_rows(store, stats, store_transfers)
+    reporter.table(["measure", "value", "unit"], rows, title=STORE_TITLE, left={2})
+    reporter.note(STORE_CAPTION if store_transfers is not None else STORE_CAPTION + STORE_FIRST_CAPTION)

@@ -30,6 +30,7 @@ from production_test_framework.reporting.kv_cache import (
     report_kv_cache,
     worker_roles,
 )
+from production_test_framework.vllm.metrics import StoreTransfers
 
 PREFILL = "http://node:8100/metrics"
 DECODE = "http://node:8200/metrics"
@@ -238,6 +239,19 @@ class TestMooncakeStore:
         assert rows["keys evicted"] == "40"
         assert (rows["loaded by workers, rate"], rows["saved by workers, rate"]) == ("2.00", "0.50")
         assert rows["loaded by workers, failed"] == "at least 1" and "saved by workers, failed" not in rows
+
+    def test_transfers_read_around_the_run_replace_aiperfs(self, tmp_path):
+        _export(tmp_path, STORE)
+        reporter = MagicMock()
+        moved = [StoreTransfers(5e9, 2, 0, 8e9, 4, 3), StoreTransfers(1e9, 1, 0)]
+        report_kv_cache(
+            reporter, worker_kv_stats(tmp_path), None, mooncake_store_stats(tmp_path), store_transfers=moved
+        )
+        rows = {name: value for name, value, _ in reporter.table.call_args.args[1]}
+        assert (rows["loaded by workers"], rows["loaded by workers, rate"]) == ("6.0", "2.00")
+        assert (rows["saved by workers"], rows["saved by workers, rate"]) == ("8.0", "2.00")
+        assert (rows["loaded by workers, failed"], rows["saved by workers, failed"]) == ("0", "3")
+        assert "leave out" not in reporter.note.call_args.args[0]
 
     def test_a_master_that_does_not_count_skipped_writes(self):
         store = MooncakeStoreStats(puts_started=900, puts_ended=890)
