@@ -94,6 +94,25 @@ class TestSamplerWorkers:
         assert summary.gpu_roles == {0: "prefill", 1: "decode"}
         assert summary.worker_roles == {"node:8100": "prefill", "node:8200": "decode"}
 
+    def test_reads_the_metrics_urls_given(self):
+        sampler = PowerSampler()
+        with patch("production_test_framework.agentx.power.threading.Thread"):
+            sampler.start(
+                [VllmWorker("prefill", 8100, (0,), hostname="node"), VllmWorker("decode", 8200, (1,), hostname="node")],
+                ["http://other:8000/metrics"],
+            )
+        with (
+            patch("production_test_framework.agentx.power.gpu_readings", return_value=[]),
+            patch(
+                "production_test_framework.agentx.power.worker_reading", return_value=WorkerReading("other:8000")
+            ) as read,
+        ):
+            sampler._sample()
+        summary = sampler.stop()
+        read.assert_called_once_with("http://other:8000/metrics")
+        assert summary.gpu_roles == {0: "prefill", 1: "decode"}
+        assert summary.worker_roles == {}
+
     def test_no_urls_reads_no_worker(self):
         sampler = PowerSampler()
         with (

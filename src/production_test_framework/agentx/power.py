@@ -335,11 +335,19 @@ class PowerSampler:
             due += self._interval * max(1, math.ceil((now - due) / self._interval))
             self._stop.wait(max(0.0, due - now))
 
-    def start(self, workers: Sequence[VllmWorker] = ()) -> None:
-        """Sample afresh until :meth:`stop`, reading each of the vLLM *workers*' metrics too."""
-        self._metrics_urls = tuple(f"{worker.url}/metrics" for worker in workers)
+    def start(self, workers: Sequence[VllmWorker] = (), metrics_urls: Sequence[str] | None = None) -> None:
+        """
+        Sample afresh until :meth:`stop`, reading each of the vLLM *workers*' metrics too, or those
+        at *metrics_urls* when given, such as workers on other hosts.
+        """
+        self._metrics_urls = (
+            tuple(metrics_urls) if metrics_urls is not None else tuple(f"{worker.url}/metrics" for worker in workers)
+        )
+        read = {urlsplit(url).netloc for url in self._metrics_urls}
         self._gpu_roles = {gpu: worker.role for worker in workers for gpu in worker.gpus}
-        self._worker_roles = {urlsplit(worker.url).netloc: worker.role for worker in workers}
+        self._worker_roles = {
+            netloc: worker.role for worker in workers if (netloc := urlsplit(worker.url).netloc) in read
+        }
         self._stop.clear()
         self._started = time.monotonic()
         self._timeline, self._limits, self._wall, self._errors = [], [], [], {}
