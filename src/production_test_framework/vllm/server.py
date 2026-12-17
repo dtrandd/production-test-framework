@@ -42,6 +42,7 @@ __all__ = [
     "GPU_VENDORS",
     "KV_CONNECTORS",
     "NVIDIA",
+    "PUSH_VLLM_IMAGES",
     "ROCM_VLLM_IMAGE",
     "ROUTER_IMAGE",
     "VLLM_IMAGE",
@@ -56,6 +57,7 @@ __all__ = [
     "aggregated_workers",
     "check_docker",
     "check_image_fits",
+    "default_image",
     "check_model_fits",
     "cuda_cache",
     "detect_gpus",
@@ -133,6 +135,14 @@ class VllmError(Exception):
 
 #: The vLLM image built for each vendor's GPUs.
 VLLM_IMAGES = {NVIDIA: VLLM_IMAGE, AMD: ROCM_VLLM_IMAGE}
+#: The image for each vendor's GPUs when prefill pushes the KV cache, which needs vLLM 0.34.
+PUSH_VLLM_IMAGES = {NVIDIA: "vllm/vllm-openai:v0.34.0", AMD: ROCM_VLLM_IMAGE}
+
+
+def default_image(vendor: GpuVendor, kv_transfer: str | None = None) -> str:
+    """The vLLM image for *vendor*'s GPUs, one with NixlPushConnector when *kv_transfer* is nixl-push."""
+    return (PUSH_VLLM_IMAGES if kv_transfer == "nixl-push" else VLLM_IMAGES)[vendor]
+
 
 #: What to check on the target when a vendor's GPUs cannot be used.
 GPU_HINTS = {NVIDIA: NVIDIA_HINT, AMD: AMD_HINT}
@@ -487,7 +497,7 @@ class VllmDeployment:
         self.args = args or {}
         self.kv_transfer = kv_transfer
         self.vendor = vendor
-        self.image = image or VLLM_IMAGES[vendor]
+        self.image = image or default_image(vendor, kv_transfer if self.disaggregated else None)
         self.env = env or {}
         self.router_image = router_image
         self.cache = cache or hf_cache(host)

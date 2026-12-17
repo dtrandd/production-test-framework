@@ -211,6 +211,23 @@ class TestDeployment:
         (run,) = host.docker_runs()
         assert "rocm/vllm:rdna" in run and server.VLLM_IMAGES[AMD] not in run
 
+    @pytest.mark.parametrize(
+        ("workers", "kv_transfer", "image"),
+        [
+            (disaggregated_workers(Pool(), Pool()), "nixl-push", "vllm/vllm-openai:v0.34.0"),
+            (disaggregated_workers(Pool(), Pool()), "nixl", server.VLLM_IMAGE),
+            (aggregated_workers(8080, 1), "nixl-push", server.VLLM_IMAGE),
+        ],
+    )
+    def test_a_push_on_nvidia_takes_an_image_that_has_it(self, tmp_path, workers, kv_transfer, image):
+        assert _deployment(FakeHost(), workers, log_dir=tmp_path, kv_transfer=kv_transfer).image == image
+
+    def test_an_image_given_is_kept_for_a_push(self, tmp_path):
+        workers = disaggregated_workers(Pool(), Pool())
+        deployment = _deployment(FakeHost(), workers, log_dir=tmp_path, kv_transfer="nixl-push", image="mine:1")
+        assert deployment.image == "mine:1"
+        assert server.default_image(AMD, "nixl-push") == server.ROCM_VLLM_IMAGE
+
     def test_nvidia_mounts_the_hosts_cuda_cache_made_first(self, tmp_path):
         host = FakeHost(local=False)
         _deployment(host, aggregated_workers(8080, 1), log_dir=tmp_path).start()
