@@ -303,6 +303,20 @@ class TestDeployment:
                 pass
         assert remove.call_args.args[0].startswith("vllm-") and remove.call_args.kwargs["host"] is host
 
+    @pytest.mark.parametrize("kv_transfer, connector", [("nixl", "NixlConnector"), ("nixl-push", "NixlPushConnector")])
+    def test_prefill_and_decode_agree_on_who_moves_the_kv_cache(self, tmp_path, kv_transfer, connector):
+        host = FakeHost()
+        with patch.object(server, "master_answers", side_effect=[False, True, True]):
+            _deployment(
+                host,
+                disaggregated_workers(Pool(), Pool()),
+                log_dir=tmp_path,
+                store=MooncakeStore(),
+                kv_transfer=kv_transfer,
+            ).start()
+        _, prefill, decode, _ = host.docker_runs()
+        assert f'"{connector}"' in prefill[-1] and f'"{connector}"' in decode[-1]
+
     def test_an_unknown_kv_transfer(self, tmp_path):
         workers = disaggregated_workers(Pool(), Pool())
         with pytest.raises(VllmError, match="'lmcache' is not one of nixl"):

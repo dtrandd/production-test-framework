@@ -35,9 +35,9 @@ USAGE_CAPTION = (
 TRANSFER_TITLE = "KV cache transfers (NIXL)"
 
 TRANSFER_CAPTION = (
-    "vLLM counts each transfer on the decode worker that pulls a request's KV cache from a prefill "
-    "worker. Each of the worker's GPUs makes its own. Transfers overlap, so their summed time can exceed "
-    "the run; GB/s per transfer is the data moved over that summed time."
+    "vLLM counts each transfer on the worker that makes it: decode when it pulls a request's KV cache from a "
+    "prefill worker, prefill when it pushes it. Each of the worker's GPUs makes its own. Transfers overlap, so "
+    "their summed time can exceed the run; GB/s per transfer is the data moved over that summed time."
 )
 
 HIT_RATE_TITLE = "KV cache hit rate by role"
@@ -60,8 +60,8 @@ PREFIX_HIT_CAPTION = (
 
 HANDOFF_TITLE = "P to D handoff"
 HANDOFF_CAPTION = (
-    "The KV cache decode workers pulled from prefill workers over NIXL, apart from what prefill loaded from "
-    "the Mooncake store. Each decode GPU makes its own transfers, and vLLM pools a worker's GPUs, so the "
+    "The KV cache decode workers got from prefill workers over NIXL, apart from what prefill loaded from "
+    "the Mooncake store. Each decode GPU has its own transfers, and vLLM pools a worker's GPUs, so the "
     "figures per GPU are means. Every GPU in a worker receives KV cache for all of the worker's prompt tokens, "
     "so those are not divided among them. A request waits for the slowest of its transfers, which vLLM does not "
     "report: with several, its time is between their mean and the request's mean time queued on decode, which "
@@ -142,13 +142,15 @@ def kv_transfer_rows(stats: Sequence[WorkerKvStats], roles: Mapping[str, str] | 
 
 def worker_roles(stats: Sequence[WorkerKvStats], roles: Mapping[str, str] | None = None) -> dict[str, str]:
     """
-    Each worker's role: *roles*', else, in a run with transfers, decode for a worker that pulled
-    any and prefill for the rest. Empty for an aggregated run.
+    Each worker's role: *roles*', else, in a run with transfers, decode for a worker that generated
+    tokens after a request's first, or that made transfers if none did, and prefill for the rest.
+    Empty for an aggregated run.
     """
     known = {endpoint: role for endpoint, role in (roles or {}).items() if role in ("prefill", "decode")}
     if not any(worker.transfers for worker in stats):
         return known
-    return {w.endpoint: known.get(w.endpoint) or ("decode" if w.transfers else "prefill") for w in stats}
+    decodes = {w.endpoint for w in stats if w.decoded_tokens} or {w.endpoint for w in stats if w.transfers}
+    return {w.endpoint: known.get(w.endpoint) or ("decode" if w.endpoint in decodes else "prefill") for w in stats}
 
 
 def _share(part: float, whole: float) -> str:
@@ -230,16 +232,18 @@ def handoff_rows(
     stats: Sequence[WorkerKvStats], roles: Mapping[str, str], decode_gpus: int | None = None
 ) -> list[list[str]]:
     """
-    The decode workers' pulls from prefill as ``(measure, all decode GPUs, per decode GPU, per
-    request)``; [] when there were none. Without *decode_gpus*, the total across the decode workers,
-    what depends on it is "-".
+    The KV cache decode workers got from prefill as ``(measure, all decode GPUs, per decode GPU, per
+    request)``; [] when there was none. vLLM counts the transfers on decode when it pulls and, when it
+    made none, on prefill, which pushed. Without *decode_gpus*, the total across the decode
+    workers, what depends on it is "-".
     """
     decode = [w for w in stats if roles.get(w.endpoint) == "decode"]
-    transfers = sum(w.transfers for w in decode)
-    if not transfers:
+    movers = decode if any(w.transfers for w in decode) else [w for w in stats if w.endpoint in roles]
+    transfers = sum(w.transfers for w in movers)
+    if not decode or not transfers:
         return []
-    failed, requests = sum(w.failed_transfers for w in decode), sum(w.requests for w in decode)
-    moved, seconds = sum(w.bytes_transferred for w in decode), sum(w.transfer_seconds for w in decode)
+    failed, requests = sum(w.failed_transfers for w in movers), sum(w.requests for w in decode)
+    moved, seconds = sum(w.bytes_transferred for w in movers), sum(w.transfer_seconds for w in movers)
     handed = sum(w.transferred_tokens for w in decode)
     share = _share(handed, handed + sum(w.cached_tokens + w.computed_tokens for w in decode))
     share = share if share == "-" else f"{share}%"

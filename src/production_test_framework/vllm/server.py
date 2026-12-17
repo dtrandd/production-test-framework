@@ -85,7 +85,9 @@ REMOVE_TIMEOUT = 120.0
 WORKER_BASE_PORTS = {"prefill": 8100, "decode": 8200}
 NIXL_SIDE_CHANNEL_BASE_PORT = 5600
 
-KV_CONNECTORS = {"nixl": "NixlConnector"}
+#: Decode pulls the KV cache from prefill, or prefill pushes it. NixlConnector's transfer_mode pushes
+#: too, but vLLM before 0.34 ignores it and pulls.
+KV_CONNECTORS = {"nixl": "NixlConnector", "nixl-push": "NixlPushConnector"}
 
 #: Where the NVIDIA driver keeps kernels it compiles for a GPU a library has no binary for, such as
 #: vLLM's FlashAttention on Blackwell; kept on the host, so only the first container compiles them.

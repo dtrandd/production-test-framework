@@ -28,7 +28,8 @@ PROMPT_TOKENS_BY_SOURCE = "vllm:prompt_tokens_by_source"
 PREEMPTIONS = "vllm:num_preemptions"
 REQUESTS = "vllm:request_success"
 QUEUE_SECONDS = "vllm:request_queue_time_seconds"
-#: prompt_tokens_by_source's sources: found in the worker's prefix cache, pulled over its KV connector, or prefilled
+INTER_TOKEN_SECONDS = "vllm:inter_token_latency_seconds"
+#: prompt_tokens_by_source's sources: found in the worker's prefix cache, received over its KV connector, or prefilled
 CACHE_HIT, KV_TRANSFER, COMPUTED = "local_cache_hit", "external_kv_transfer", "local_compute"
 CACHE_CONFIG = "vllm:cache_config_info"
 STORE_BYTES = "vllm:mooncake_store_operation_bytes"
@@ -54,9 +55,9 @@ class WorkerKvStats:
     """
     One worker, named by its metrics endpoint's ``host:port``: the % of its KV cache pool in use;
     its prompt tokens by where their KV cache came from; the requests it preempted for lack of KV
-    cache; the NIXL transfers it made, which vLLM counts on the side that pulls the KV cache
-    (decode), one or more per GPU for each request; what it loaded from and saved to a Mooncake
-    store; and the requests it finished and their summed time queued.
+    cache; the NIXL transfers it made, pulls on decode or pushes on prefill, one or more per GPU
+    for each request; what it loaded from and saved to a Mooncake store; and the requests it
+    finished and their summed time queued.
     """
 
     endpoint: str
@@ -80,6 +81,8 @@ class WorkerKvStats:
     store_failed_saves: int = 0
     requests: int = 0
     queue_seconds: float = 0.0
+    #: The tokens it generated after each request's first, which a prefill worker never does
+    decoded_tokens: int = 0
     #: The tokens its GPUs' prefix cache holds, 0 when it is off; None when the server does not say
     cache_tokens: int | None = None
     #: The bytes a token takes in the store from each of its GPUs, None when it saved nothing
@@ -253,6 +256,7 @@ def worker_kv_stats(artifact_dir: Path) -> list[WorkerKvStats]:
     caches = _cache_blocks(metrics.get(CACHE_CONFIG))
     preemptions = _by_endpoint(metrics.get(PREEMPTIONS))
     requests, queued = _by_endpoint(metrics.get(REQUESTS)), _by_endpoint(metrics.get(QUEUE_SECONDS))
+    decoded = _by_endpoint(metrics.get(INTER_TOKEN_SECONDS))
     return [
         WorkerKvStats(
             endpoint=endpoint,
@@ -275,6 +279,7 @@ def worker_kv_stats(artifact_dir: Path) -> list[WorkerKvStats]:
             store_failed_saves=store_failed.get((endpoint, STORE_SAVE), 0),
             requests=int(_total(requests.get(endpoint, []), "total")),
             queue_seconds=_total(queued.get(endpoint, []), "sum"),
+            decoded_tokens=int(_total(decoded.get(endpoint, []), "count")),
             cache_tokens=caches[endpoint][0] if endpoint in caches else None,
             store_token_bytes=(
                 store_bytes.get((endpoint, STORE_SAVE), 0.0) / keys / caches[endpoint][1]

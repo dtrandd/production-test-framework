@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Delos Data, Inc.
 """
 A vLLM worker's Prometheus ``/metrics`` read once: how full its KV cache pool is, how many bytes of
-KV cache it has pulled over NIXL since it started, and what it has loaded from and saved to a
+KV cache it has moved over NIXL since it started, and what it has loaded from and saved to a
 Mooncake store.
 """
 
@@ -46,7 +46,7 @@ class MetricsUnavailable(RuntimeError):
 class WorkerReading:
     """
     One worker, named by its metrics endpoint's ``host:port``: the % of its KV cache pool in use, and
-    the bytes it has pulled over NIXL so far; None where it reports none.
+    the bytes it has moved over NIXL so far; None where it reports none.
     """
 
     endpoint: str

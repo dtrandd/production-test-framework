@@ -4,6 +4,7 @@
 """Unit tests for the vLLM workers' KV cache usage and transfers."""
 
 import json
+from dataclasses import replace
 from unittest.mock import MagicMock
 
 import pytest
@@ -34,6 +35,9 @@ from production_test_framework.reporting.kv_cache import (
 )
 from production_test_framework.vllm.metrics import StoreTransfers
 from production_test_framework.workload.mooncake_workload import ExpectedHitRate
+
+#: What vLLM counts on the worker that makes the NIXL transfers
+NIXL_FIELDS = ("transfers", "bytes_transferred", "transfer_seconds", "failed_transfers")
 
 PREFILL = "http://node:8100/metrics"
 DECODE = "http://node:8200/metrics"
@@ -69,6 +73,7 @@ DISAGG = {
         ]
     },
     "vllm:num_preemptions": {"series": [_series(PREFILL, total=0.0), _series(DECODE, total=3.0)]},
+    "vllm:inter_token_latency_seconds": {"series": [_series(PREFILL, count=0), _series(DECODE, count=500, sum=9.0)]},
 }
 
 
@@ -279,11 +284,25 @@ class TestMooncakeStore:
 
 
 class TestRoles:
-    def test_the_worker_that_pulls_is_decode_unless_named(self, tmp_path):
+    def test_the_worker_that_generates_is_decode_unless_named(self, tmp_path):
         stats = worker_kv_stats(_export(tmp_path, DISAGG))
         assert worker_roles(stats) == {"node:8100": "prefill", "node:8200": "decode"}
         assert worker_roles(stats, {"node:8100": "decode"})["node:8100"] == "decode"
         assert worker_roles([WorkerKvStats("node:8080")], {"node:8080": "server"}) == {}
+        assert worker_roles([replace(w, decoded_tokens=0) for w in stats]) == worker_roles(stats)
+
+    def test_a_push_counted_on_prefill_gives_the_same_roles_and_handoff(self, tmp_path):
+        prefill, decode = worker_kv_stats(_export(tmp_path, STORE))
+        decode = replace(decode, requests=15, queue_seconds=3.0)
+        made = {name: getattr(decode, name) for name in NIXL_FIELDS}
+        pushed = [replace(prefill, **made), replace(decode, **dict.fromkeys(NIXL_FIELDS, 0))]
+        roles = worker_roles(pushed)
+        assert roles == worker_roles([prefill, decode]) == {"node:8100": "prefill", "node:8200": "decode"}
+        assert handoff_rows(pushed, roles, 2) == handoff_rows([prefill, decode], roles, 2) != []
+
+    def test_the_handoff_leaves_out_what_prefill_moves_beside_decodes_pulls(self):
+        stats = [WorkerKvStats("p:1", transfers=100), WorkerKvStats("d:1", transfers=10, requests=10)]
+        assert handoff_rows(stats, {"p:1": "prefill", "d:1": "decode"})[0][1] == "10"
 
     def test_the_handoff_is_not_a_store_hit(self, tmp_path):
         stats = worker_kv_stats(_export(tmp_path, STORE))
