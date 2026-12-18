@@ -20,6 +20,7 @@ __all__ = [
     "kv_cache_usage_rows",
     "kv_transfer_rows",
     "mooncake_store_rows",
+    "nixl_mode",
     "prefix_hit_rows",
     "report_kv_cache",
     "worker_roles",
@@ -153,6 +154,16 @@ def worker_roles(stats: Sequence[WorkerKvStats], roles: Mapping[str, str] | None
     return {w.endpoint: known.get(w.endpoint) or ("decode" if w.endpoint in decodes else "prefill") for w in stats}
 
 
+def nixl_mode(stats: Sequence[WorkerKvStats], roles: Mapping[str, str]) -> str | None:
+    """
+    How the KV cache went from prefill to decode: "pull" when a decode worker made the NIXL transfers,
+    which vLLM counts on the worker that makes them, "push" when only another worker did, None when none did.
+    """
+    if any(w.transfers for w in stats if roles.get(w.endpoint) == "decode"):
+        return "pull"
+    return "push" if any(w.transfers for w in stats if w.endpoint in roles) else None
+
+
 def _share(part: float, whole: float) -> str:
     return f"{100 * part / whole:.1f}" if whole > 0 else "-"
 
@@ -238,10 +249,10 @@ def handoff_rows(
     workers, what depends on it is "-".
     """
     decode = [w for w in stats if roles.get(w.endpoint) == "decode"]
-    movers = decode if any(w.transfers for w in decode) else [w for w in stats if w.endpoint in roles]
-    transfers = sum(w.transfers for w in movers)
-    if not decode or not transfers:
+    if not decode or not (mode := nixl_mode(stats, roles)):
         return []
+    movers = decode if mode == "pull" else [w for w in stats if w.endpoint in roles]
+    transfers = sum(w.transfers for w in movers)
     failed, requests = sum(w.failed_transfers for w in movers), sum(w.requests for w in decode)
     moved, seconds = sum(w.bytes_transferred for w in movers), sum(w.transfer_seconds for w in movers)
     handed = sum(w.transferred_tokens for w in decode)

@@ -26,6 +26,7 @@ from .formatting import convert_time, format_cell, format_duration, format_for_u
 from .kv_cache import report_kv_cache, worker_roles
 from .power import report_power
 from .sessions import aiperf_session_latency, session_figure, session_rows
+from .ttft_split import report_ttft_split
 from .workload import _token_ratio
 
 __all__ = [
@@ -500,15 +501,18 @@ def report_agentx_result(
             if sessions:
                 reporter.table(["measure", "value", "unit"], session_rows(sessions), title=f"{name} sessions", left={2})
             report_power(reporter, power)
+            workers = worker_kv_stats(agentx.artifact_dir)
+            roles = power.worker_roles if power else None
             report_kv_cache(
                 reporter,
-                worker_kv_stats(agentx.artifact_dir),
-                power.worker_roles if power else None,
+                workers,
+                roles,
                 mooncake_store_stats(agentx.artifact_dir),
                 Counter(power.gpu_roles.values()) if power else None,
                 store_transfers,
                 expected_hits,
             )
+            report_ttft_split(reporter, workers, roles, agentx.metrics.get("time_to_first_token"))
             if workload.prefix_block_tokens:
                 report_cached_ttft(reporter, agentx.artifact_dir / PROFILE_EXPORT_FILE, workload.prefix_block_tokens)
             if economics is not None and agentx.scored:

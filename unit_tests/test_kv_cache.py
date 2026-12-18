@@ -13,6 +13,8 @@ from production_test_framework.agentx.server_metrics import (
     SERVER_METRICS_FILE,
     MooncakeStoreStats,
     WorkerKvStats,
+    add_buckets,
+    bucket_quantile,
     mooncake_store_stats,
     worker_kv_stats,
 )
@@ -110,6 +112,34 @@ class TestWorkerKvStats:
 
     def test_no_transfer_time_has_no_rate(self):
         assert WorkerKvStats("node:8100").transfer_rate is None
+
+    def test_reads_the_time_queued_in_prefill_and_to_the_first_token(self, tmp_path):
+        engine = {**_series(PREFILL, count=2, sum=1.0), "buckets": {"1.0": 1, "+Inf": 2}}
+        metrics = {
+            "vllm:kv_cache_usage_perc": {"series": [_series(PREFILL, avg=0.5)]},
+            "vllm:request_queue_time_seconds": {"series": [engine, engine]},
+            "vllm:request_prefill_time_seconds": {"series": [_series(PREFILL, count=4, sum=6.0)]},
+            "vllm:time_to_first_token_seconds": {"series": [_series(PREFILL, count=5, sum=20.0)]},
+        }
+        [worker] = worker_kv_stats(_export(tmp_path, metrics))
+        assert (worker.timed_requests, worker.queue_seconds, worker.prefill_seconds) == (4, 2.0, 6.0)
+        assert (worker.first_tokens, worker.first_token_seconds) == (5, 20.0)
+        assert worker.queue_buckets == {"1.0": 2, "+Inf": 4}
+
+    @pytest.mark.parametrize(
+        ("q", "expected"), [(0.5, 1.75), (0.25, 1.125), (0.2, 1.0), (0.1, 0.5), (0.9, 2.0), (1.0, 2.0)]
+    )
+    def test_estimates_a_quantile_from_the_buckets_as_prometheus_does(self, q, expected):
+        assert bucket_quantile({"2.0": 6, "1.0": 2, "+Inf": 10}, q) == pytest.approx(expected)
+
+    def test_adds_up_buckets_with_the_same_bounds_only(self):
+        assert add_buckets([{"1.0": 1, "+Inf": 2}, {}, {"1.0": 3, "+Inf": 3}]) == {"1.0": 4, "+Inf": 5}
+        assert add_buckets([{"1.0": 1, "+Inf": 2}, {"2.0": 1, "+Inf": 2}]) == {}
+        assert add_buckets([]) == {}
+
+    def test_no_quantile_without_requests(self):
+        assert bucket_quantile({}, 0.5) is None
+        assert bucket_quantile({"1.0": 0, "+Inf": 0}, 0.5) is None
 
 
 class TestKvCacheReport:

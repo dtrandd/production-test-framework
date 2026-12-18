@@ -8,15 +8,25 @@ scraped during the profiling phase.
 
 import json
 import logging
+import math
 import statistics
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 _log = logging.getLogger(__name__)
 
-__all__ = ["SERVER_METRICS_FILE", "MooncakeStoreStats", "WorkerKvStats", "mooncake_store_stats", "worker_kv_stats"]
+__all__ = [
+    "SERVER_METRICS_FILE",
+    "MooncakeStoreStats",
+    "WorkerKvStats",
+    "add_buckets",
+    "bucket_quantile",
+    "mooncake_store_stats",
+    "worker_kv_stats",
+]
 
 SERVER_METRICS_FILE = "server_metrics_export.json"
 
@@ -28,6 +38,8 @@ PROMPT_TOKENS_BY_SOURCE = "vllm:prompt_tokens_by_source"
 PREEMPTIONS = "vllm:num_preemptions"
 REQUESTS = "vllm:request_success"
 QUEUE_SECONDS = "vllm:request_queue_time_seconds"
+PREFILL_SECONDS = "vllm:request_prefill_time_seconds"
+FIRST_TOKEN_SECONDS = "vllm:time_to_first_token_seconds"
 INTER_TOKEN_SECONDS = "vllm:inter_token_latency_seconds"
 #: prompt_tokens_by_source's sources: found in the worker's prefix cache, received over its KV connector, or prefilled
 CACHE_HIT, KV_TRANSFER, COMPUTED = "local_cache_hit", "external_kv_transfer", "local_compute"
@@ -56,8 +68,9 @@ class WorkerKvStats:
     One worker, named by its metrics endpoint's ``host:port``: the % of its KV cache pool in use;
     its prompt tokens by where their KV cache came from; the requests it preempted for lack of KV
     cache; the NIXL transfers it made, pulls on decode or pushes on prefill, one or more per GPU
-    for each request; what it loaded from and saved to a Mooncake store; and the requests it
-    finished and their summed time queued.
+    for each request; what it loaded from and saved to a Mooncake store; the requests it
+    finished and their summed time queued and in prefill; and its summed time to first token. Each
+    time's buckets are vLLM's histogram, ``{upper bound: requests at or under it}``.
     """
 
     endpoint: str
@@ -81,6 +94,15 @@ class WorkerKvStats:
     store_failed_saves: int = 0
     requests: int = 0
     queue_seconds: float = 0.0
+    #: The requests vLLM timed when they finished, their time queued and their time in prefill
+    timed_requests: int = 0
+    prefill_seconds: float = 0.0
+    #: The requests it gave a first token, and their summed time to it
+    first_tokens: int = 0
+    first_token_seconds: float = 0.0
+    queue_buckets: Mapping[str, float] = field(default_factory=dict)
+    prefill_buckets: Mapping[str, float] = field(default_factory=dict)
+    first_token_buckets: Mapping[str, float] = field(default_factory=dict)
     #: The tokens it generated after each request's first, which a prefill worker never does
     decoded_tokens: int = 0
     #: The tokens its GPUs' prefix cache holds, 0 when it is off; None when the server does not say
@@ -201,6 +223,43 @@ def _pct(stats: list[dict[str, Any]], key: str, combine=statistics.mean) -> floa
     return 100 * combine(values) if values else None
 
 
+def add_buckets(maps: Iterable[Mapping[str, float]]) -> dict[str, float]:
+    """Histograms' cumulative buckets added up, leaving out empty ones; {} when their bounds differ."""
+    each = [buckets for buckets in maps if buckets]
+    if not each or any(buckets.keys() != each[0].keys() for buckets in each):
+        return {}
+    return {bound: sum(buckets[bound] for buckets in each) for bound in each[0]}
+
+
+def _buckets(metric: dict[str, Any] | None) -> dict[str, dict[str, float]]:
+    """Each endpoint's histogram buckets, added up across its engines."""
+    found: dict[str, list[Mapping[str, float]]] = {}
+    for series in (metric or {}).get("series") or []:
+        if endpoint := urlsplit(series.get("endpoint_url") or "").netloc:
+            found.setdefault(endpoint, []).append(series.get("buckets") or {})
+    return {endpoint: add_buckets(maps) for endpoint, maps in found.items()}
+
+
+def bucket_quantile(buckets: Mapping[str, float], q: float) -> float | None:
+    """
+    The *q* quantile of a histogram's cumulative *buckets*, as Prometheus's histogram_quantile estimates
+    it: linear within the bucket it falls in, the highest finite bound in +Inf. None without requests.
+    """
+    bounds = sorted((float(bound), count) for bound, count in buckets.items())
+    if not bounds or not (total := bounds[-1][1]):
+        return None
+    rank, lower, below = q * total, 0.0, 0.0
+    for bound, count in bounds:
+        if count >= rank:
+            if math.isinf(bound):
+                return lower
+            if count == below:
+                return bound
+            return lower + (bound - lower) * (rank - below) / (count - below)
+        lower, below = bound, count
+    return lower  # q above 1
+
+
 def _total(stats: list[dict[str, Any]], key: str) -> float:
     return sum(float(s.get(key) or 0) for s in stats)
 
@@ -255,8 +314,13 @@ def worker_kv_stats(artifact_dir: Path) -> list[WorkerKvStats]:
     store_keys = _by_label(metrics.get(STORE_KEYS), "operation")
     caches = _cache_blocks(metrics.get(CACHE_CONFIG))
     preemptions = _by_endpoint(metrics.get(PREEMPTIONS))
-    requests, queued = _by_endpoint(metrics.get(REQUESTS)), _by_endpoint(metrics.get(QUEUE_SECONDS))
+    requests, queued, prefilled, first = (
+        _by_endpoint(metrics.get(name)) for name in (REQUESTS, QUEUE_SECONDS, PREFILL_SECONDS, FIRST_TOKEN_SECONDS)
+    )
     decoded = _by_endpoint(metrics.get(INTER_TOKEN_SECONDS))
+    queue_buckets, prefill_buckets, first_buckets = (
+        _buckets(metrics.get(name)) for name in (QUEUE_SECONDS, PREFILL_SECONDS, FIRST_TOKEN_SECONDS)
+    )
     return [
         WorkerKvStats(
             endpoint=endpoint,
@@ -279,6 +343,13 @@ def worker_kv_stats(artifact_dir: Path) -> list[WorkerKvStats]:
             store_failed_saves=store_failed.get((endpoint, STORE_SAVE), 0),
             requests=int(_total(requests.get(endpoint, []), "total")),
             queue_seconds=_total(queued.get(endpoint, []), "sum"),
+            timed_requests=int(_total(queued.get(endpoint, []), "count")),
+            prefill_seconds=_total(prefilled.get(endpoint, []), "sum"),
+            first_tokens=int(_total(first.get(endpoint, []), "count")),
+            first_token_seconds=_total(first.get(endpoint, []), "sum"),
+            queue_buckets=queue_buckets.get(endpoint, {}),
+            prefill_buckets=prefill_buckets.get(endpoint, {}),
+            first_token_buckets=first_buckets.get(endpoint, {}),
             decoded_tokens=int(_total(decoded.get(endpoint, []), "count")),
             cache_tokens=caches[endpoint][0] if endpoint in caches else None,
             store_token_bytes=(
