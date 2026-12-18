@@ -42,6 +42,7 @@ __all__ = [
     "GPU_VENDORS",
     "KV_CONNECTORS",
     "NVIDIA",
+    "PULL_KV_LEASE_S",
     "PUSH_VLLM_IMAGES",
     "ROCM_VLLM_IMAGE",
     "ROUTER_IMAGE",
@@ -90,6 +91,9 @@ NIXL_SIDE_CHANNEL_BASE_PORT = 5600
 #: Decode pulls the KV cache from prefill, or prefill pushes it. NixlConnector's transfer_mode pushes
 #: too, but vLLM before 0.34 ignores it and pulls.
 KV_CONNECTORS = {"nixl": "NixlConnector", "nixl-push": "NixlPushConnector"}
+#: How long prefill holds a request's KV cache for decode to pull, up from vLLM's 30 s, which a
+#: request waiting on a busy decode outlasts
+PULL_KV_LEASE_S = 480
 
 #: Where the NVIDIA driver keeps kernels it compiles for a GPU a library has no binary for, such as
 #: vLLM's FlashAttention on Blackwell; kept on the host, so only the first container compiles them.
@@ -553,6 +557,8 @@ class VllmDeployment:
             ]  # fmt: skip
             flags = [*gpu_flags(self.vendor, worker.gpus), *shared]
             transfer = {"kv_connector": connector, "kv_role": "kv_both"} if self.disaggregated else None
+            if transfer and self.kv_transfer == "nixl":
+                transfer["kv_connector_extra_config"] = {"kv_lease_duration": PULL_KV_LEASE_S}
             store = self.store if self.store and self.store.uses_store(worker.role) else None
             if store:
                 transfer = store.transfer_config(transfer)

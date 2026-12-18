@@ -34,8 +34,9 @@ USAGE_CAPTION = (
     "recomputed."
 )
 EXPIRED_CAPTION = (
-    " KV expired: requests whose KV cache a prefill worker freed because its lease (kv_lease_duration, 30 s by "
-    "default) ran out before decode took it, so decode could not read it (NIXL pull) or receive it (push)."
+    " KV expired: requests whose KV cache a prefill worker freed because its lease (kv_lease_duration, vLLM's 30 s "
+    "by default, 480 s for a pull the test started) ran out before decode took it, so decode could not read it "
+    "(NIXL pull) or receive it (push)."
 )
 TRANSFER_TITLE = "KV cache transfers (NIXL)"
 

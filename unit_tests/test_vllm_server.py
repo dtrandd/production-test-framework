@@ -3,6 +3,8 @@
 
 """Unit tests for starting vLLM in docker on a host."""
 
+import json
+import shlex
 from unittest.mock import patch
 
 import pytest
@@ -333,6 +335,15 @@ class TestDeployment:
             ).start()
         _, prefill, decode, _ = host.docker_runs()
         assert f'"{connector}"' in prefill[-1] and f'"{connector}"' in decode[-1]
+
+    @pytest.mark.parametrize("kv_transfer, lease", [("nixl", server.PULL_KV_LEASE_S), ("nixl-push", None)])
+    def test_a_pull_holds_the_kv_cache_longer_than_vllms_lease(self, tmp_path, kv_transfer, lease):
+        host = FakeHost()
+        _deployment(host, disaggregated_workers(Pool(), Pool()), log_dir=tmp_path, kv_transfer=kv_transfer).start()
+        for run in host.docker_runs()[:2]:
+            argv = shlex.split(run[-1])
+            config = json.loads(argv[argv.index("--kv-transfer-config") + 1])
+            assert config.get("kv_connector_extra_config", {}).get("kv_lease_duration") == lease
 
     def test_an_unknown_kv_transfer(self, tmp_path):
         workers = disaggregated_workers(Pool(), Pool())
