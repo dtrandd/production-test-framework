@@ -33,6 +33,10 @@ USAGE_CAPTION = (
     "its own prefill (computed). A preemption evicts a running request's KV cache for lack of room, so it is "
     "recomputed."
 )
+EXPIRED_CAPTION = (
+    " KV expired: requests whose KV cache a prefill worker freed because its lease (kv_lease_duration, 30 s by "
+    "default) ran out before decode took it, so decode could not read it (NIXL pull) or receive it (push)."
+)
 TRANSFER_TITLE = "KV cache transfers (NIXL)"
 
 TRANSFER_CAPTION = (
@@ -91,10 +95,26 @@ def _name(endpoint: str, roles: Mapping[str, str]) -> list[str]:
     return [roles.get(endpoint, "-"), endpoint] if roles else [endpoint]
 
 
-def kv_cache_usage_rows(stats: Sequence[WorkerKvStats], roles: Mapping[str, str] | None = None) -> list[list[str]]:
+def _expired(worker: WorkerKvStats, gpus: int | None) -> str:
+    """*worker*'s expired requests, from vLLM's count per GPU and its *gpus*; that count without them."""
+    expired, engines = worker.expired_kv, worker.engines
+    if expired is None:
+        return "-"
+    if expired and (not gpus or gpus % engines):
+        return f"{expired} GPU counts"
+    return _count(expired / (gpus // engines)) if expired else "0"
+
+
+def kv_cache_usage_rows(
+    stats: Sequence[WorkerKvStats],
+    roles: Mapping[str, str] | None = None,
+    gpus: Mapping[str, int] | None = None,
+    expired: bool = False,
+) -> list[list[str]]:
     """
     ``([role,] worker, mean, p90, max)`` % of each worker's KV cache pool in use, then its prefix
-    tokens cached, transferred and computed %, and its preemptions.
+    tokens cached, transferred and computed %, and its preemptions; with *expired*, then its requests
+    whose KV cache expired, using *gpus*, each worker's number of GPUs by endpoint.
     """
     return [
         [
@@ -106,6 +126,7 @@ def kv_cache_usage_rows(stats: Sequence[WorkerKvStats], roles: Mapping[str, str]
             _pct(worker.transferred_pct),
             _pct(worker.computed_pct),
             str(worker.preemptions),
+            *([_expired(worker, (gpus or {}).get(worker.endpoint))] if expired else []),
         ]
         for worker in stats
         if worker.usage_avg_pct is not None
@@ -351,6 +372,7 @@ def report_kv_cache(
     role_gpus: Mapping[str, int] | None = None,
     store_transfers: Sequence[StoreTransfers] | None = None,
     expected_hits: Callable[..., ExpectedHitRate] | None = None,
+    worker_gpus: Mapping[str, int] | None = None,
 ) -> None:
     """
     The KV cache usage table; for a disaggregated run, the hit rate by role, the transfers and the P
@@ -359,17 +381,20 @@ def report_kv_cache(
     disaggregated; see :func:`worker_roles` for those it leaves out. *store_transfers* is what the
     workers loaded and saved, where it was read before and after the run. *role_gpus* is how many GPUs
     each role has in all. *expected_hits* adds the prefix cache hit rate it expects; see :func:`prefix_hit_rows`.
+    *worker_gpus* is each worker's number of GPUs, by endpoint, where known.
     """
     role_gpus = role_gpus or {}
     roles = worker_roles(stats, roles)
     worker = ["role", "worker"] if roles else ["worker"]
-    if usage := kv_cache_usage_rows(stats, roles):
+    expiry = any(w.expired_kv is not None for w in stats)
+    if usage := kv_cache_usage_rows(stats, roles, worker_gpus, expiry):
         reporter.table(
-            [*worker, "mean %", "p90 %", "max %", "cached %", "transferred %", "computed %", "preemptions"],
+            [*worker, "mean %", "p90 %", "max %", "cached %", "transferred %", "computed %", "preemptions"]
+            + (["KV expired"] if expiry else []),
             usage,
             title=USAGE_TITLE,
         )
-        reporter.note(USAGE_CAPTION)
+        reporter.note(USAGE_CAPTION + (EXPIRED_CAPTION if expiry else ""))
     if rates := hit_rate_rows(stats, roles or {w.endpoint: "server" for w in stats if store}, store is not None):
         reporter.table(
             ["role", "prompt tokens", "prefix cache %", "store hit rate %", "P to D handoff %", "computed %"],

@@ -34,6 +34,7 @@ KV_CACHE_USAGE = "vllm:kv_cache_usage_perc"
 NIXL_BYTES = "vllm:nixl_bytes_transferred"
 NIXL_SECONDS = "vllm:nixl_xfer_time_seconds"
 NIXL_FAILED = "vllm:nixl_num_failed_transfers"
+NIXL_EXPIRED = "vllm:nixl_num_kv_expired_reqs"
 PROMPT_TOKENS_BY_SOURCE = "vllm:prompt_tokens_by_source"
 PREEMPTIONS = "vllm:num_preemptions"
 REQUESTS = "vllm:request_success"
@@ -67,10 +68,11 @@ class WorkerKvStats:
     """
     One worker, named by its metrics endpoint's ``host:port``: the % of its KV cache pool in use;
     its prompt tokens by where their KV cache came from; the requests it preempted for lack of KV
-    cache; the NIXL transfers it made, pulls on decode or pushes on prefill, one or more per GPU
-    for each request; what it loaded from and saved to a Mooncake store; the requests it
-    finished and their summed time queued and in prefill; and its summed time to first token. Each
-    time's buckets are vLLM's histogram, ``{upper bound: requests at or under it}``.
+    cache; the requests whose KV cache expired on it; the NIXL transfers it made, pulls on decode
+    or pushes on prefill, one or more per GPU for each request; what it loaded from and saved to a
+    Mooncake store; the requests it finished and their summed time queued and in prefill; and its
+    summed time to first token. Each time's buckets are vLLM's histogram, ``{upper bound: requests at
+    or under it}``.
     """
 
     endpoint: str
@@ -81,6 +83,10 @@ class WorkerKvStats:
     bytes_transferred: float = 0.0
     transfer_seconds: float = 0.0
     failed_transfers: int = 0
+    #: Counted once per GPU; None when it does not report them
+    expired_kv: int | None = None
+    #: Its vLLM engines, one per data parallel rank, which share its GPUs evenly
+    engines: int = 1
     cached_tokens: float = 0.0
     transferred_tokens: float = 0.0
     computed_tokens: float = 0.0
@@ -304,8 +310,9 @@ def mooncake_store_stats(artifact_dir: Path) -> MooncakeStoreStats | None:
 def worker_kv_stats(artifact_dir: Path) -> list[WorkerKvStats]:
     """Each worker's KV cache figures from *artifact_dir*'s server metrics, by endpoint; [] without them."""
     metrics = _metrics(artifact_dir)
-    usage, sent, seconds, failed = (
-        _by_endpoint(metrics.get(name)) for name in (KV_CACHE_USAGE, NIXL_BYTES, NIXL_SECONDS, NIXL_FAILED)
+    usage, sent, seconds, failed, expired = (
+        _by_endpoint(metrics.get(name))
+        for name in (KV_CACHE_USAGE, NIXL_BYTES, NIXL_SECONDS, NIXL_FAILED, NIXL_EXPIRED)
     )
     sources = _by_label(metrics.get(PROMPT_TOKENS_BY_SOURCE), "source")
     store_bytes = _by_label(metrics.get(STORE_BYTES), "operation")
@@ -331,6 +338,8 @@ def worker_kv_stats(artifact_dir: Path) -> list[WorkerKvStats]:
             bytes_transferred=_total(sent.get(endpoint, []), "sum"),
             transfer_seconds=_total(seconds.get(endpoint, []), "sum"),
             failed_transfers=int(_total(failed.get(endpoint, []), "total")),
+            expired_kv=int(_total(expired[endpoint], "total")) if endpoint in expired else None,
+            engines=max(1, len(expired.get(endpoint, []))),
             cached_tokens=sources.get((endpoint, CACHE_HIT), 0.0),
             transferred_tokens=sources.get((endpoint, KV_TRANSFER), 0.0),
             computed_tokens=sources.get((endpoint, COMPUTED), 0.0),

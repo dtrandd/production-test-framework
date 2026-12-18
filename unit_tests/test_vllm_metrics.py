@@ -93,6 +93,7 @@ class TestSamplerWorkers:
         assert summary.errors == ["vLLM metrics: node:8200: refused"]
         assert summary.gpu_roles == {0: "prefill", 1: "decode"}
         assert summary.worker_roles == {"node:8100": "prefill", "node:8200": "decode"}
+        assert summary.worker_gpus == {"node:8100": 1, "node:8200": 1}
 
     def test_reads_the_metrics_urls_given(self):
         sampler = PowerSampler()
@@ -111,7 +112,7 @@ class TestSamplerWorkers:
         summary = sampler.stop()
         read.assert_called_once_with("http://other:8000/metrics")
         assert summary.gpu_roles == {0: "prefill", 1: "decode"}
-        assert summary.worker_roles == {}
+        assert summary.worker_roles == summary.worker_gpus == {}
 
     def test_no_urls_reads_no_worker(self):
         sampler = PowerSampler()

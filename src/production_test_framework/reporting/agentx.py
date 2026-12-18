@@ -511,6 +511,7 @@ def report_agentx_result(
                 Counter(power.gpu_roles.values()) if power else None,
                 store_transfers,
                 expected_hits,
+                worker_gpus=power.worker_gpus if power else None,
             )
             report_ttft_split(reporter, workers, roles, agentx.metrics.get("time_to_first_token"))
             if workload.prefix_block_tokens:

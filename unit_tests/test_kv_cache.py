@@ -19,6 +19,7 @@ from production_test_framework.agentx.server_metrics import (
     worker_kv_stats,
 )
 from production_test_framework.reporting.kv_cache import (
+    EXPIRED_CAPTION,
     HANDOFF_TITLE,
     HIT_RATE_TITLE,
     PREFIX_HIT_TITLE,
@@ -140,6 +141,41 @@ class TestWorkerKvStats:
     def test_no_quantile_without_requests(self):
         assert bucket_quantile({}, 0.5) is None
         assert bucket_quantile({"1.0": 0, "+Inf": 0}, 0.5) is None
+
+
+class TestExpiredKv:
+    """Requests whose KV cache prefill freed when the lease ran out: vLLM counts each once per GPU."""
+
+    EXPIRED = {
+        **DISAGG,
+        "vllm:nixl_num_kv_expired_reqs": {"series": [_series(PREFILL, total=12.0), _series(DECODE, total=0.0)]},
+    }
+    ROLES = {"node:8100": "prefill", "node:8200": "decode"}
+
+    def test_reads_each_workers_count_and_none_without_the_metric(self, tmp_path):
+        assert [w.expired_kv for w in worker_kv_stats(_export(tmp_path, self.EXPIRED))] == [12, 0]
+        assert [w.expired_kv for w in worker_kv_stats(_export(tmp_path, DISAGG))] == [None, None]
+        two = {**DISAGG, "vllm:nixl_num_kv_expired_reqs": {"series": [_series(PREFILL, total=4.0)] * 2}}
+        assert [(w.expired_kv, w.engines) for w in worker_kv_stats(_export(tmp_path, two))][0] == (8, 2)
+
+    def test_counts_requests_with_the_workers_gpus_else_gpu_counts(self, tmp_path):
+        stats = worker_kv_stats(_export(tmp_path, self.EXPIRED))
+        gpus = {"node:8100": 4, "node:8200": 4}
+        assert [row[-1] for row in kv_cache_usage_rows(stats, self.ROLES, gpus, True)] == ["3", "0"]
+        assert [row[-1] for row in kv_cache_usage_rows(stats, self.ROLES, expired=True)] == ["12 GPU counts", "0"]
+
+    def test_each_data_parallel_engine_counts_on_its_own_gpus(self):
+        worker = WorkerKvStats("node:8100", 1.0, expired_kv=10, engines=2)
+        assert [row[-1] for row in kv_cache_usage_rows([worker], {}, {"node:8100": 4}, True)] == ["5"]
+        assert [row[-1] for row in kv_cache_usage_rows([worker], {}, {"node:8100": 3}, True)] == ["10 GPU counts"]
+
+    @pytest.mark.parametrize("shown", [True, False])
+    def test_the_report_adds_the_column_and_its_caption_only_when_reported(self, tmp_path, shown):
+        reporter = MagicMock()
+        report_kv_cache(reporter, worker_kv_stats(_export(tmp_path, self.EXPIRED if shown else DISAGG)), self.ROLES)
+        header, rows = reporter.table.call_args_list[0].args
+        caption = reporter.note.call_args_list[0].args[0]
+        assert ("KV expired" in header, EXPIRED_CAPTION in caption) == (shown, shown)
 
 
 class TestKvCacheReport:
