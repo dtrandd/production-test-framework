@@ -18,7 +18,8 @@ WITHIN = "  of which: "
 CAPTION = (
     "The means add up to the client's: vLLM gives each worker's timings as a sum and a count. Percentiles do "
     "not add up, since the slowest requests of one part are not those of another. They are estimates from "
-    "vLLM's histogram buckets, pooled over the workers of a role, and are exact for the client, from aiperf. "
+    "vLLM's histogram buckets, pooled over the workers of a role, with no bucket reaching past the client's "
+    "longest TTFT, and are exact for the client, from aiperf. "
     "A part that is the difference of two timings has none. "
     "Prefill's queue is the time a request waited before it was scheduled, and its first token includes "
     "tokenizing and scheduling. With NIXL pull the router sends a request to decode once prefill has answered, "
@@ -86,9 +87,12 @@ def ttft_split_rows(
         ]
     elif decode:
         parts.append(("decode: after prefill's first token (push)", decode_ttft - prefill_ttft, {}))
-    lines = [(name, mean, [bucket_quantile(buckets, p / 100) for p in PERCENTILES]) for name, mean, buckets in parts]
     client = client or {}
     unit = str(client.get("unit", ""))
+    longest = _seconds(client.get("max"), unit)
+    lines = [
+        (name, mean, [bucket_quantile(buckets, p / 100, longest) for p in PERCENTILES]) for name, mean, buckets in parts
+    ]
     if (total := _seconds(client.get("avg"), unit)) is not None:
         served = sum(mean for name, mean, _ in parts if not name.startswith(WITHIN))
         lines += [

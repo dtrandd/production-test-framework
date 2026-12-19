@@ -133,6 +133,11 @@ class TestWorkerKvStats:
     def test_estimates_a_quantile_from_the_buckets_as_prometheus_does(self, q, expected):
         assert bucket_quantile({"2.0": 6, "1.0": 2, "+Inf": 10}, q) == pytest.approx(expected)
 
+    @pytest.mark.parametrize(("q", "expected"), [(0.5, 1.75), (0.9, 2.375), (1.0, 2.5)])
+    def test_takes_a_bound_above_the_longest_observation_as_the_longest(self, q, expected):
+        assert bucket_quantile({"1.0": 2, "2.0": 6, "8.0": 10, "+Inf": 10}, q, most=2.5) == pytest.approx(expected)
+        assert bucket_quantile({"1.0": 2, "+Inf": 10}, q, most=2.5) == pytest.approx(1.0 + 1.5 * (q * 10 - 2) / 8)
+
     def test_adds_up_buckets_with_the_same_bounds_only(self):
         assert add_buckets([{"1.0": 1, "+Inf": 2}, {}, {"1.0": 3, "+Inf": 3}]) == {"1.0": 4, "+Inf": 5}
         assert add_buckets([{"1.0": 1, "+Inf": 2}, {"2.0": 1, "+Inf": 2}]) == {}

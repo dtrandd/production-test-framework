@@ -84,6 +84,12 @@ def test_percentiles_come_from_vllms_buckets_and_from_aiperf_for_the_client():
     assert rows["TTFT seen by the client"] == ["3,000", "4,000", "6,000", "8,000"]
 
 
+def test_no_percentile_is_longer_than_the_clients_longest_ttft():
+    server = [replace(SERVER[0], queue_buckets={"1.0": 0, "60.0": 10, "+Inf": 10})]
+    rows = _percentiles(server, {}, {**CLIENT_4100, "max": 9000.0})
+    assert rows["server: waiting in its queue"] == ["5,000", "7,000", "8,200", "8,600"]
+
+
 FAST = {"1.0": 10, "3.0": 10, "+Inf": 10}
 
 

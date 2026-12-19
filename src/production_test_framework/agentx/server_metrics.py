@@ -246,10 +246,11 @@ def _buckets(metric: dict[str, Any] | None) -> dict[str, dict[str, float]]:
     return {endpoint: add_buckets(maps) for endpoint, maps in found.items()}
 
 
-def bucket_quantile(buckets: Mapping[str, float], q: float) -> float | None:
+def bucket_quantile(buckets: Mapping[str, float], q: float, most: float | None = None) -> float | None:
     """
     The *q* quantile of a histogram's cumulative *buckets*, as Prometheus's histogram_quantile estimates
-    it: linear within the bucket it falls in, the highest finite bound in +Inf. None without requests.
+    it: linear within the bucket it falls in, the highest finite bound in +Inf. A bucket's bound above
+    *most*, the longest any observation can be, is taken as *most*. None without requests.
     """
     bounds = sorted((float(bound), count) for bound, count in buckets.items())
     if not bounds or not (total := bounds[-1][1]):
@@ -257,6 +258,8 @@ def bucket_quantile(buckets: Mapping[str, float], q: float) -> float | None:
     rank, lower, below = q * total, 0.0, 0.0
     for bound, count in bounds:
         if count >= rank:
+            if most is not None and bound > most:
+                bound = max(most, lower)
             if math.isinf(bound):
                 return lower
             if count == below:
