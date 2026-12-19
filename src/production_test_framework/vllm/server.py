@@ -139,13 +139,17 @@ class VllmError(Exception):
 
 #: The vLLM image built for each vendor's GPUs.
 VLLM_IMAGES = {NVIDIA: VLLM_IMAGE, AMD: ROCM_VLLM_IMAGE}
-#: The image for each vendor's GPUs when prefill pushes the KV cache, which needs vLLM 0.34.
+#: The image for each vendor's GPUs when prefill pushes the KV cache or workers use a Mooncake store,
+#: which need vLLM 0.34.
 PUSH_VLLM_IMAGES = {NVIDIA: "vllm/vllm-openai:v0.34.0", AMD: ROCM_VLLM_IMAGE}
 
 
-def default_image(vendor: GpuVendor, kv_transfer: str | None = None) -> str:
-    """The vLLM image for *vendor*'s GPUs, one with NixlPushConnector when *kv_transfer* is nixl-push."""
-    return (PUSH_VLLM_IMAGES if kv_transfer == "nixl-push" else VLLM_IMAGES)[vendor]
+def default_image(vendor: GpuVendor, kv_transfer: str | None = None, store: bool = False) -> str:
+    """
+    The vLLM image for *vendor*'s GPUs, one with NixlPushConnector when *kv_transfer* is nixl-push
+    and with MooncakeStoreConnector when the workers use a *store*.
+    """
+    return (PUSH_VLLM_IMAGES if kv_transfer == "nixl-push" or store else VLLM_IMAGES)[vendor]
 
 
 #: What to check on the target when a vendor's GPUs cannot be used.
@@ -501,7 +505,7 @@ class VllmDeployment:
         self.args = args or {}
         self.kv_transfer = kv_transfer
         self.vendor = vendor
-        self.image = image or default_image(vendor, kv_transfer if self.disaggregated else None)
+        self.image = image or default_image(vendor, kv_transfer if self.disaggregated else None, store is not None)
         self.env = env or {}
         self.router_image = router_image
         self.cache = cache or hf_cache(host)

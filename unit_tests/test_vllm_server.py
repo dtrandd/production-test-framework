@@ -224,6 +224,12 @@ class TestDeployment:
     def test_a_push_on_nvidia_takes_an_image_that_has_it(self, tmp_path, workers, kv_transfer, image):
         assert _deployment(FakeHost(), workers, log_dir=tmp_path, kv_transfer=kv_transfer).image == image
 
+    @pytest.mark.parametrize("workers", [aggregated_workers(8080, 1), disaggregated_workers(Pool(), Pool())])
+    def test_a_store_on_nvidia_takes_an_image_that_has_it(self, tmp_path, workers):
+        deployment = _deployment(FakeHost(), workers, log_dir=tmp_path, kv_transfer="nixl", store=MooncakeStore())
+        assert deployment.image == server.PUSH_VLLM_IMAGES[server.NVIDIA]
+        assert server.default_image(AMD, store=True) == server.ROCM_VLLM_IMAGE
+
     def test_an_image_given_is_kept_for_a_push(self, tmp_path):
         workers = disaggregated_workers(Pool(), Pool())
         deployment = _deployment(FakeHost(), workers, log_dir=tmp_path, kv_transfer="nixl-push", image="mine:1")
