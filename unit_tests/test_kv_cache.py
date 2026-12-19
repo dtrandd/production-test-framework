@@ -501,6 +501,13 @@ class TestPrefixHits:
         assert (prefill.cache_tokens, prefill.store_token_bytes) == (tokens, 6e9 / 1000 / 64)
         assert (decode.cache_tokens, decode.store_token_bytes) == (None, None)
 
+    def test_the_report_notes_a_trace_it_could_not_read(self, tmp_path):
+        reporter = MagicMock()
+        expected = MagicMock(side_effect=OSError("no trace"))
+        report_kv_cache(reporter, worker_kv_stats(_export(tmp_path, DISAGG)), expected_hits=expected)
+        assert PREFIX_HIT_TITLE not in [c.kwargs.get("title") for c in reporter.table.call_args_list]
+        assert any("no trace" in c.args[0] for c in reporter.note.call_args_list)
+
     def test_the_report_leaves_out_decode(self, tmp_path):
         reporter = MagicMock()
         report_kv_cache(reporter, worker_kv_stats(_export(tmp_path, DISAGG)), expected_hits=self._expected)

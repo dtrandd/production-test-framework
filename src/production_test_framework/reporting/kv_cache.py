@@ -5,6 +5,7 @@ Report each vLLM worker's KV cache usage, where its prompt tokens came from and 
 NIXL KV cache transfers, and the Mooncake store the workers share if any, during a run.
 """
 
+import logging
 import math
 import statistics
 from collections.abc import Callable, Mapping, Sequence
@@ -25,6 +26,8 @@ __all__ = [
     "report_kv_cache",
     "worker_roles",
 ]
+
+_log = logging.getLogger(__name__)
 
 USAGE_TITLE = "vLLM KV cache usage"
 USAGE_CAPTION = (
@@ -406,12 +409,14 @@ def report_kv_cache(
     prefill = [w for w in stats if roles.get(w.endpoint) != "decode"]
     if expected_hits is not None and prefill:
         gpus = role_gpus.get("prefill" if roles else "server", 0) // len(prefill)
-        reporter.table(
-            ["", "GPU cache %", "Mooncake store %", "total %"],
-            prefix_hit_rows(prefill, expected_hits, store, gpus or None),
-            title=PREFIX_HIT_TITLE,
-        )
-        reporter.note(PREFIX_HIT_CAPTION)
+        try:
+            hits = prefix_hit_rows(prefill, expected_hits, store, gpus or None)
+        except (OSError, ValueError) as exc:
+            _log.warning("Could not estimate the prefix cache hit rate: %s", exc)
+            reporter.note(f"{PREFIX_HIT_TITLE}: not estimated, since the trace could not be read ({exc}).")
+        else:
+            reporter.table(["", "GPU cache %", "Mooncake store %", "total %"], hits, title=PREFIX_HIT_TITLE)
+            reporter.note(PREFIX_HIT_CAPTION)
     if transfers := kv_transfer_rows(stats, roles):
         reporter.table(
             [*worker, "transfers", "GB moved", "summed transfer time (s)", "GB/s per transfer", "failed"],

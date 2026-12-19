@@ -33,29 +33,37 @@ class CachedRequest:
     cached_tokens: int
 
 
+def _cached_request(line: str) -> tuple[int, float, int, int | None] | None:
+    """``(sent ns, TTFT, prompt tokens, cached tokens)`` of a profiling record that reported usage, else None."""
+    try:
+        record = json.loads(line)
+        meta, metrics = record.get("metadata") or {}, record.get("metrics") or {}
+        values = [
+            (metrics.get(name) or {}).get("value")
+            for name in ("time_to_first_token", "usage_prompt_tokens", "usage_prompt_cache_read_tokens")
+        ]
+        sent = meta.get("request_start_ns")
+        if meta.get("benchmark_phase") == "warmup" or None in (sent, *values[:2]):
+            return None
+        return int(sent), float(values[0]), int(values[1]), values[2]
+    except ValueError, TypeError, AttributeError:
+        return None
+
+
 def cached_requests(profile_export: Path) -> list[CachedRequest]:
     """
-    The requests of an aiperf ``profile_export.jsonl`` that reported usage, without warmup. []
-    when it is unreadable, or when no request reported a cached token count: then the server does
-    not report them, as older vLLMs leave the count out of a miss but not of a hit.
+    The requests of an aiperf ``profile_export.jsonl`` that reported usage, without warmup and
+    lines that do not parse, such as one an interrupted run cut short. [] when it is unreadable, or
+    when no request reported a cached token count: then the server does not report them, as older
+    vLLMs leave the count out of a miss but not of a hit.
     """
     found: list[tuple[int, float, int, int | None]] = []
     try:
         with profile_export.open(encoding="utf-8") as lines:
             for line in lines:
-                if not line.strip():
-                    continue
-                record = json.loads(line)
-                meta, metrics = record.get("metadata") or {}, record.get("metrics") or {}
-                values = [
-                    (metrics.get(name) or {}).get("value")
-                    for name in ("time_to_first_token", "usage_prompt_tokens", "usage_prompt_cache_read_tokens")
-                ]
-                sent = meta.get("request_start_ns")
-                if meta.get("benchmark_phase") == "warmup" or None in (sent, *values[:2]):
-                    continue
-                found.append((int(sent), float(values[0]), int(values[1]), values[2]))
-    except OSError, ValueError, AttributeError:
+                if line.strip() and (request := _cached_request(line)):
+                    found.append(request)
+    except OSError:
         return []
     if all(cached is None for *_, cached in found):
         return []

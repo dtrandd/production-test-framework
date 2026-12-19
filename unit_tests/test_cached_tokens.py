@@ -40,6 +40,12 @@ def test_a_missing_count_is_a_miss_when_others_have_one(tmp_path):
     assert cached_requests(path) == [CachedRequest(0.0, 900, 1000, 0), CachedRequest(2.0, 100, 1000, 512)]
 
 
+def test_a_line_that_does_not_parse_is_left_out_alone(tmp_path):
+    path = _export(tmp_path, _record(5, 900, 1000, 0), _record(7, 100, 1000, 512))
+    path.write_text(path.read_text() + '["not a record"]\n{"metadata": {"request_start_ns": 9')
+    assert cached_requests(path) == [CachedRequest(0.0, 900, 1000, 0), CachedRequest(2.0, 100, 1000, 512)]
+
+
 def test_no_count_at_all_is_not_taken_for_misses(tmp_path):
     reporter = MagicMock()
     report_cached_ttft(reporter, _export(tmp_path, _record(0, 900, 1000, None)), 512)
