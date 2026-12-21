@@ -393,10 +393,18 @@ class TestRunnerRows:
 class TestGitRows:
     """The checkout under test, and never an exception."""
 
-    def test_a_directory_that_is_not_a_checkout_says_so(self, tmp_path):
+    def test_a_directory_that_is_not_a_checkout_says_so(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("CODE_VERSION", raising=False)
+        monkeypatch.delenv("CI_COMMIT_SHORT_SHA", raising=False)
         ((label, value),) = git_rows(tmp_path)
         assert label == "code under test"
-        assert "not collected" in value
+        assert "not collected" in value and "CODE_VERSION" in value
+
+    @pytest.mark.parametrize("name", ["CODE_VERSION", "CI_COMMIT_SHORT_SHA"])
+    def test_a_copy_takes_the_version_from_the_environment(self, tmp_path, monkeypatch, name):
+        monkeypatch.delenv("CODE_VERSION", raising=False)
+        monkeypatch.setenv(name, "3778e05b")
+        assert git_rows(tmp_path) == [["code under test", f"3778e05b (from {name}; not a git checkout)"]]
 
 
 class TestProfileRows:
