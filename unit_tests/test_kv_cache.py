@@ -406,7 +406,7 @@ class TestRoles:
                 queue_seconds=536 * queued,
             )
         ]
-        assert handoff_rows(stats, {"node:8200": "decode"}, decode_gpus=4) == [
+        assert handoff_rows(stats, {"node:8200": "decode"}, gpus_per_worker=4) == [
             ["successful transfers", "2,144", "536", "4"],
             ["failed transfers", "0", "0", "0"],
             ["prompt tokens handed off", "5,701,441", "5,701,441", "10,637"],
@@ -428,7 +428,9 @@ class TestRoles:
             )
             for i in (0, 1)
         ]
-        rows = {row[0]: row[1:] for row in handoff_rows(stats, {w.endpoint: "decode" for w in stats}, decode_gpus=2)}
+        rows = {
+            row[0]: row[1:] for row in handoff_rows(stats, {w.endpoint: "decode" for w in stats}, gpus_per_worker=1)
+        }
         assert rows["prompt tokens handed off"] == ["2,000", "1,000", "100"]
         assert (rows["time"][2], rows["rate"][2]) == ("100.0 ms", "20.00 GB/s")
 
@@ -507,6 +509,24 @@ class TestPrefixHits:
         report_kv_cache(reporter, worker_kv_stats(_export(tmp_path, DISAGG)), expected_hits=expected)
         assert PREFIX_HIT_TITLE not in [c.kwargs.get("title") for c in reporter.table.call_args_list]
         assert any("no trace" in c.args[0] for c in reporter.note.call_args_list)
+
+    def test_the_report_sizes_by_the_gpus_of_a_worker_of_each_role(self):
+        prefill = [
+            WorkerKvStats(f"node:810{i}", computed_tokens=1, cache_tokens=2048, store_token_bytes=500.0) for i in (0, 1)
+        ]
+        decode = [
+            WorkerKvStats(f"node:820{i}", transfers=10, bytes_transferred=8e9, transfer_seconds=1, decoded_tokens=5)
+            for i in (0, 1)
+        ]
+        roles = {**{w.endpoint: "prefill" for w in prefill}, **{w.endpoint: "decode" for w in decode}}
+        reporter = MagicMock()
+        store = MooncakeStoreStats(capacity_bytes=1e7)
+        report_kv_cache(
+            reporter, prefill + decode, roles, store, {"prefill": 4, "decode": 4}, expected_hits=self._expected
+        )
+        assert self.sizes["store_cache_tokens"] == 1e7 / (500.0 * 4)
+        (table,) = [c for c in reporter.table.call_args_list if c.kwargs["title"] == HANDOFF_TITLE]
+        assert {row[0]: row[1:] for row in table.args[1]}["data moved"][1] == "2.0 GB, 0.80 GB per transfer"
 
     def test_the_report_leaves_out_decode(self, tmp_path):
         reporter = MagicMock()
