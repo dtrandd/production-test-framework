@@ -473,7 +473,8 @@ class VllmDeployment:
     kernels the driver compiles. With *store*, a Mooncake master is started first and the workers
     that use it pool their KV cache there. Containers are named after *name* and their logs saved to *log_dir*.
 
-    When prefill pushes (*kv_transfer* ``nixl-push``), :meth:`start` runs *image* with the NIXL push
+    *kv_transfer* says who moves the KV cache from prefill to decode: ``nixl-push``, the default, has
+    prefill push it; ``nixl`` has decode pull it. When prefill pushes, :meth:`start` runs *image* with the NIXL push
     heartbeat patch and, if *router_image* is :data:`ROUTER_IMAGE`, the router with the learning-turn
     patch (see :mod:`.push_patches`); a *router_image* of its own runs as it is.
     :meth:`start` starts them and waits until *url* answers; :meth:`stop` removes them. Used as
@@ -489,7 +490,7 @@ class VllmDeployment:
         *,
         log_dir: Path,
         args: dict[str, Any] | None = None,
-        kv_transfer: str = "nixl",
+        kv_transfer: str = "nixl-push",
         vendor: GpuVendor = NVIDIA,
         image: str | None = None,
         env: dict[str, Any] | None = None,
