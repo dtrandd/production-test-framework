@@ -238,31 +238,52 @@ class TestDeployment:
 
     @pytest.mark.parametrize("vendor", [NVIDIA, AMD])
     @pytest.mark.parametrize("image", [None, "mine:1"])
-    def test_a_push_runs_its_image_with_the_heartbeat_patch(self, tmp_path, vendor, image):
+    def test_a_push_runs_its_images_with_the_push_patches(self, tmp_path, vendor, image):
         host = FakeHost()
         workers = disaggregated_workers(Pool(), Pool())
         deployment = _deployment(host, workers, log_dir=tmp_path, kv_transfer="nixl-push", vendor=vendor, image=image)
         base = deployment.image
-        with patch.object(server, "push_heartbeat_image", return_value="patched:1") as build:
+        with (
+            patch.object(server, "push_heartbeat_image", return_value="patched:1") as build,
+            patch.object(server, "push_router_image", return_value="router-patched:1") as build_router,
+        ):
             deployment.start()
         build.assert_called_once_with(host, base)
-        prefill, decode, _ = host.docker_runs()
+        build_router.assert_called_once_with(host, server.ROUTER_IMAGE)
+        prefill, decode, router = host.docker_runs()
         assert "patched:1" in prefill and "patched:1" in decode
+        assert "router-patched:1" in router
 
     @pytest.mark.parametrize(
         ("workers", "kv_transfer"),
         [(disaggregated_workers(Pool(), Pool()), "nixl"), (aggregated_workers(8080, 1), "nixl-push")],
     )
     def test_only_a_push_is_patched(self, tmp_path, workers, kv_transfer):
-        with patch.object(server, "push_heartbeat_image") as build:
+        with (
+            patch.object(server, "push_heartbeat_image") as build,
+            patch.object(server, "push_router_image") as build_router,
+        ):
             _deployment(FakeHost(), workers, log_dir=tmp_path, kv_transfer=kv_transfer).start()
         build.assert_not_called()
+        build_router.assert_not_called()
 
     def test_a_failed_patch_build_stops_the_start(self, tmp_path):
         host = FakeHost()
         deployment = _deployment(host, disaggregated_workers(Pool(), Pool()), log_dir=tmp_path, kv_transfer="nixl-push")
-        error = server.PushHeartbeatError("no patch for vLLM 0.19.0")
+        error = server.PushPatchError("no patch for vLLM 0.19.0")
         with patch.object(server, "push_heartbeat_image", side_effect=error), pytest.raises(VllmError, match="0.19.0"):
+            deployment.start()
+        assert host.docker_runs() == []
+
+    def test_a_failed_router_patch_build_stops_the_start(self, tmp_path):
+        host = FakeHost()
+        deployment = _deployment(host, disaggregated_workers(Pool(), Pool()), log_dir=tmp_path, kv_transfer="nixl-push")
+        error = server.PushPatchError("no patch for vllm-router v0.1.9")
+        with (
+            patch.object(server, "push_heartbeat_image", return_value="patched:1"),
+            patch.object(server, "push_router_image", side_effect=error),
+            pytest.raises(VllmError, match="v0.1.9"),
+        ):
             deployment.start()
         assert host.docker_runs() == []
 

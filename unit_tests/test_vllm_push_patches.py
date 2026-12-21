@@ -1,14 +1,20 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
 # Copyright (c) 2026 Delos Data, Inc.
 
-"""Unit tests for building vLLM images with the NIXL push heartbeat patch."""
+"""Unit tests for building vLLM and vllm-router images with the NIXL push patches."""
 
 from pathlib import PurePosixPath
 
 import pytest
 
 from production_test_framework.ssh import CommandResult
-from production_test_framework.vllm.push_heartbeat import PATCH_DIR, PushHeartbeatError, push_heartbeat_image
+from production_test_framework.vllm.push_patches import (
+    HEARTBEAT_PATCH_DIR,
+    ROUTER_PATCH_DIR,
+    PushPatchError,
+    push_heartbeat_image,
+    push_router_image,
+)
 
 OK = CommandResult(0, "", "")
 #: A legacy docker build of a vLLM image with no patch: the step's output on stdout.
@@ -53,7 +59,9 @@ def test_the_patched_image_is_built_from_the_base():
     assert build[build.index("-t") + 1] == image
     context = build[-1]
     assert {str(PurePosixPath(path).parent) for path in host.written} == {context}
-    assert {PurePosixPath(path).name for path in host.written} == {p.name for p in PATCH_DIR.iterdir() if p.is_file()}
+    assert {PurePosixPath(path).name for path in host.written} == {
+        p.name for p in HEARTBEAT_PATCH_DIR.iterdir() if p.is_file()
+    }
     assert host.commands[-1] == ["rm", "-rf", context]
 
 
@@ -68,20 +76,49 @@ def test_each_base_gets_its_own_image():
 
 
 def test_a_failed_build_says_why():
-    with pytest.raises(PushHeartbeatError, match="No NIXL push heartbeat patch for vLLM 0.19.0"):
+    with pytest.raises(PushPatchError, match="No NIXL push heartbeat patch for vLLM 0.19.0"):
         push_heartbeat_image(FakeHost(built=False), "vllm/vllm-openai:v0.19.0")
 
 
 def test_a_failed_write_stops_the_build_and_cleans_up():
     host = FakeHost(written=False)
-    with pytest.raises(PushHeartbeatError, match="No space left on device"):
+    with pytest.raises(PushPatchError, match="No space left on device"):
         push_heartbeat_image(host, "vllm/vllm-openai:v0.34.0")
     assert host.builds() == []
     assert host.commands[-1][:2] == ["rm", "-rf"]
 
 
 def test_each_vllm_version_with_nixl_push_has_its_patch():
-    assert sorted(p.name for p in PATCH_DIR.glob("*.patch")) == [
+    assert sorted(p.name for p in HEARTBEAT_PATCH_DIR.glob("*.patch")) == [
         "vllm-0.34.0-push-heartbeat.patch",
         "vllm-0.35.0-push-heartbeat.patch",
     ]
+
+
+def test_the_router_is_rebuilt_at_its_base_images_version():
+    host = FakeHost()
+    image = push_router_image(host, "vllm/vllm-router:v0.1.17")
+    assert image.startswith("vllm-router-push:vllm-vllm-router-v0.1.17-")
+    (build,) = host.builds()
+    args = [build[i + 1] for i, part in enumerate(build) if part == "--build-arg"]
+    assert args == ["BASE=vllm/vllm-router:v0.1.17", "REF=v0.1.17"]
+    assert {PurePosixPath(path).name for path in host.written} == {
+        p.name for p in ROUTER_PATCH_DIR.iterdir() if p.is_file()
+    }
+
+
+def test_a_router_without_a_tag_is_rebuilt_at_latest():
+    host = FakeHost()
+    push_router_image(host, "registry:5000/vllm-router")
+    (build,) = host.builds()
+    assert "REF=latest" in build
+
+
+def test_a_router_version_with_no_patch_fails():
+    host = FakeHost(built=False)
+    with pytest.raises(PushPatchError, match="vllm/vllm-router:v0.1.9 with the NIXL learning-turn patch"):
+        push_router_image(host, "vllm/vllm-router:v0.1.9")
+
+
+def test_each_router_version_has_its_patch():
+    assert sorted(p.name for p in ROUTER_PATCH_DIR.glob("*.patch")) == ["vllm-router-v0.1.17-nixl-learning-turn.patch"]

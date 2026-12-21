@@ -36,7 +36,7 @@ from .model_fit import (
     rope_override_problem,
 )
 from .mooncake_store import MooncakeStore, master_answers, master_metrics_url
-from .push_heartbeat import PushHeartbeatError, push_heartbeat_image
+from .push_patches import PushPatchError, push_heartbeat_image, push_router_image
 
 __all__ = [
     "AMD",
@@ -544,7 +544,8 @@ class VllmDeployment:
         if self.disaggregated and self.kv_transfer == "nixl-push":
             try:
                 self.image = push_heartbeat_image(self.host, self.image)
-            except PushHeartbeatError as exc:
+                self.router_image = push_router_image(self.host, self.router_image)
+            except PushPatchError as exc:
                 raise VllmError(str(exc)) from exc
         shared = [
             "--ipc", "host",
