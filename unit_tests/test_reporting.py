@@ -4,6 +4,7 @@
 """Unit tests for the run report: grouping, failures, the header and the logo."""
 
 import logging
+import platform
 from importlib import resources
 
 import pytest
@@ -21,6 +22,7 @@ from production_test_framework.reporting.environment import (
     command_output,
     display_path,
     git_rows,
+    gpu_rows,
     pool_summary,
     profile_host,
     profile_rows,
@@ -710,6 +712,21 @@ class TestDisplayPath:
     def test_repo_relative_when_run_from_outside_the_checkout(self, checkout, monkeypatch, tmp_path):
         monkeypatch.chdir(tmp_path)
         assert display_path(checkout / "suite" / "build") == "repo/suite/build"
+
+
+class TestGpuRows:
+    def test_an_nvidia_host_without_amd_smi(self, tmp_path, monkeypatch):
+        smi = tmp_path / "nvidia-smi"
+        smi.write_text(
+            '#!/bin/sh\n[ "$1" = --version ] && echo "NVIDIA-SMI version  : 620.70.06" '
+            '|| echo "0, NVIDIA RTX PRO 2000, 16384 MiB"\n'
+        )
+        smi.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+        monkeypatch.delenv("GPU_INFO_HOST", raising=False)
+        rows = dict(gpu_rows("localhost"))
+        assert rows[f"nvidia-smi version (this host {platform.node()})"] == "620.70.06"
+        assert "GPU driver" not in rows
 
 
 class TestAmdRows:
