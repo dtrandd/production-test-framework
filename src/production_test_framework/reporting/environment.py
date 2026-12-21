@@ -162,7 +162,9 @@ _GPU_INFO_SCRIPT = (
     "echo '===KMD==='; cat /proc/driver/nvidia/version 2>/dev/null; "
     "echo '===GPUS==='; nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader 2>/dev/null; "
     "echo '===AMD==='; amd-smi version 2>/dev/null; "
-    "echo '===AMDGPUS==='; amd-smi static --asic --json 2>/dev/null"
+    "echo '===AMDGPUS==='; amd-smi static --asic --json 2>/dev/null; "
+    # Succeed whichever vendor's tool is missing: the parsers tell what each one found.
+    "true"
 )
 
 
