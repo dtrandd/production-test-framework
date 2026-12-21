@@ -92,14 +92,23 @@ def runner_rows() -> list[list[str]]:
     ]
 
 
+#: Where the version comes from when *path* is not a git checkout, e.g. a copy of the tree: set
+#: by whoever copied it, else by GitLab CI.
+_VERSION_VARIABLES = ("CODE_VERSION", "CI_COMMIT_SHORT_SHA")
+
+
 def git_rows(path: Path | None = None, label: str = "code under test") -> list[list[str]]:
     """
-    Which commit of *path*'s checkout the run used, and whether it was modified.
+    Which commit of *path*'s checkout the run used, and whether it was modified; when it is not a
+    checkout, the first of :data:`_VERSION_VARIABLES` that is set.
     """
     root = Path(path) if path is not None else Path.cwd()
     describe, reason = command_output(["git", "-C", str(root), "rev-parse", "--short", "HEAD"])
     if describe is None:
-        return [[label, f"not collected -- {reason}"]]
+        for name in _VERSION_VARIABLES:
+            if version := os.getenv(name):
+                return [[label, f"{version} (from {name}; not a git checkout)"]]
+        return [[label, f"not collected -- {reason} (set {_VERSION_VARIABLES[0]} to name the version)"]]
 
     branch, _ = command_output(["git", "-C", str(root), "rev-parse", "--abbrev-ref", "HEAD"])
     status, _ = command_output(["git", "-C", str(root), "status", "--porcelain"], timeout=15.0)
