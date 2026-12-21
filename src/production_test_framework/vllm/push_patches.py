@@ -13,6 +13,7 @@ vLLM and vllm-router images patched so NIXL push does not hang.
   for, while decode holds blocks for requests that prefill has no room to start. ROUTER_PATCH_DIR
   holds a patch, for each router version, that has one request learn the mode while the others
   wait, and a Dockerfile that rebuilds the router binary of its base image's version with it.
+  The deployment patches only the default router image; one it is given runs as it is.
 """
 
 import hashlib

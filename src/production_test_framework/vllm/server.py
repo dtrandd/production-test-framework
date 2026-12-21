@@ -473,6 +473,9 @@ class VllmDeployment:
     kernels the driver compiles. With *store*, a Mooncake master is started first and the workers
     that use it pool their KV cache there. Containers are named after *name* and their logs saved to *log_dir*.
 
+    When prefill pushes (*kv_transfer* ``nixl-push``), :meth:`start` runs *image* with the NIXL push
+    heartbeat patch and, if *router_image* is :data:`ROUTER_IMAGE`, the router with the learning-turn
+    patch (see :mod:`.push_patches`); a *router_image* of its own runs as it is.
     :meth:`start` starts them and waits until *url* answers; :meth:`stop` removes them. Used as
     a context manager it does both, removing what it started if the start fails.
     """
@@ -544,7 +547,8 @@ class VllmDeployment:
         if self.disaggregated and self.kv_transfer == "nixl-push":
             try:
                 self.image = push_heartbeat_image(self.host, self.image)
-                self.router_image = push_router_image(self.host, self.router_image)
+                if self.router_image == ROUTER_IMAGE:
+                    self.router_image = push_router_image(self.host, self.router_image)
             except PushPatchError as exc:
                 raise VllmError(str(exc)) from exc
         shared = [
