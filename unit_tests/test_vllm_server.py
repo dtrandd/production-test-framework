@@ -230,6 +230,11 @@ class TestDeployment:
         assert deployment.image == server.PUSH_VLLM_IMAGES[server.NVIDIA]
         assert server.default_image(AMD, store=True) == server.ROCM_VLLM_IMAGE
 
+    def test_prefill_pushes_by_default(self, tmp_path):
+        deployment = _deployment(FakeHost(), disaggregated_workers(Pool(), Pool()), log_dir=tmp_path)
+        assert deployment.kv_transfer == "nixl-push"
+        assert deployment.image == server.PUSH_VLLM_IMAGES[NVIDIA]
+
     def test_an_image_given_is_kept_for_a_push(self, tmp_path):
         workers = disaggregated_workers(Pool(), Pool())
         deployment = _deployment(FakeHost(), workers, log_dir=tmp_path, kv_transfer="nixl-push", image="mine:1")
@@ -333,7 +338,7 @@ class TestDeployment:
     def test_disaggregated_starts_the_router_after_the_workers(self, tmp_path):
         host = FakeHost(local=False)
         workers = disaggregated_workers(Pool(), Pool())
-        deployment = _deployment(host, workers, log_dir=tmp_path, name="agentx")
+        deployment = _deployment(host, workers, log_dir=tmp_path, kv_transfer="nixl", name="agentx")
         deployment.start()
         prefill, decode, router = host.docker_runs()
         assert "--kv-transfer-config" in prefill[-1] and "VLLM_NIXL_SIDE_CHANNEL_PORT=5601" in decode
@@ -350,7 +355,8 @@ class TestDeployment:
         host = FakeHost()
         workers = disaggregated_workers(Pool(), Pool())
         with patch.object(server, "master_answers", side_effect=[False, True, True]):
-            _deployment(host, workers, log_dir=tmp_path, store=MooncakeStore("32GB", "rdma", "mlx5_0")).start()
+            store = MooncakeStore("32GB", "rdma", "mlx5_0")
+            _deployment(host, workers, log_dir=tmp_path, kv_transfer="nixl", store=store).start()
         master, prefill, decode, _ = host.docker_runs()
         assert master[master.index("--entrypoint") + 1] == "mooncake_master" and "--metrics_port=9003" in master
         assert "PYTHONHASHSEED=0" in prefill and "MOONCAKE_CONFIG_PATH=/tmp/mooncake.json" in prefill
