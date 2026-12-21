@@ -83,13 +83,28 @@ SCORING_TIMEOUT = 900.0
 PLOT_TIMEOUT = 900.0
 
 
+_LOG_LEVEL = re.compile(r" - (DEBUG|INFO|WARNING|ERROR|CRITICAL) - ")
+
+
 def plot_errors(log: Path, width: int = 200) -> str:
-    """The ERROR lines of aiperf's plot log, each cut to *width* characters."""
+    """
+    The errors of aiperf's plot log, each on a line cut to *width* characters: its ERROR line and
+    the lines that follow it up to the next record, where aiperf writes the cause.
+    """
     try:
         lines = log.read_text(encoding="utf-8").splitlines()
     except OSError:
         return ""
-    return "\n".join(line.split(" - ERROR - ", 1)[1][:width] for line in lines if " - ERROR - " in line)
+    errors: list[str] = []
+    in_error = False
+    for line in lines:
+        if record := _LOG_LEVEL.search(line):
+            in_error = record[1] == "ERROR"
+            if in_error:
+                errors.append(line[record.end() :].strip())
+        elif in_error and line.strip():
+            errors[-1] += f" {line.strip()}"
+    return "\n".join(error[:width] for error in errors)
 
 
 class AgentxInstallError(HarnessInstallError):

@@ -210,6 +210,22 @@ class TestPlotErrors:
         )
         assert plot_errors(log) == "Failed to generate ttft_over_time: browser closed"
 
+    def test_keeps_the_cause_on_the_lines_after_an_error(self, tmp_path):
+        log = tmp_path / "aiperf_plot.log"
+        log.write_text(
+            "14:02:24 - SingleRunPNGExporter - ERROR - Failed to generate ttft_over_time: \n"
+            "\n"
+            "Kaleido requires Google Chrome to be installed.\n"
+            "\n"
+            "    $ plotly_get_chrome\n"
+            "14:02:24 - SingleRunPNGExporter - WARNING - Filtered 1 requests\n"
+            "not an error\n",
+            encoding="utf-8",
+        )
+        assert plot_errors(log) == (
+            "Failed to generate ttft_over_time: Kaleido requires Google Chrome to be installed. $ plotly_get_chrome"
+        )
+
     def test_cuts_long_lines(self, tmp_path):
         log = tmp_path / "aiperf_plot.log"
         log.write_text("x - ERROR - " + "a" * 300, encoding="utf-8")
