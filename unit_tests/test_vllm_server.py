@@ -254,6 +254,19 @@ class TestDeployment:
         assert "patched:1" in prefill and "patched:1" in decode
         assert "router-patched:1" in router
 
+    def test_a_push_runs_a_router_image_given_as_it_is(self, tmp_path):
+        host = FakeHost()
+        workers = disaggregated_workers(Pool(), Pool())
+        deployment = _deployment(host, workers, log_dir=tmp_path, kv_transfer="nixl-push", router_image="my-router:1")
+        with (
+            patch.object(server, "push_heartbeat_image", return_value="patched:1"),
+            patch.object(server, "push_router_image") as build_router,
+        ):
+            deployment.start()
+        build_router.assert_not_called()
+        *_, router = host.docker_runs()
+        assert "my-router:1" in router
+
     @pytest.mark.parametrize(
         ("workers", "kv_transfer"),
         [(disaggregated_workers(Pool(), Pool()), "nixl"), (aggregated_workers(8080, 1), "nixl-push")],
