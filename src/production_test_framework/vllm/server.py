@@ -36,6 +36,7 @@ from .model_fit import (
     rope_override_problem,
 )
 from .mooncake_store import MooncakeStore, master_answers, master_metrics_url
+from .push_heartbeat import PushHeartbeatError, push_heartbeat_image
 
 __all__ = [
     "AMD",
@@ -540,6 +541,11 @@ class VllmDeployment:
         connector = KV_CONNECTORS.get(self.kv_transfer)
         if self.disaggregated and connector is None:
             raise VllmError(f"kv_transfer {self.kv_transfer!r} is not one of {', '.join(KV_CONNECTORS)}")
+        if self.disaggregated and self.kv_transfer == "nixl-push":
+            try:
+                self.image = push_heartbeat_image(self.host, self.image)
+            except PushHeartbeatError as exc:
+                raise VllmError(str(exc)) from exc
         shared = [
             "--ipc", "host",
             "--network", "host",
