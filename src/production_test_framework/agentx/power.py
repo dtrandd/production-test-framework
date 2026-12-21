@@ -228,8 +228,9 @@ class PowerSummary:
     """
     What a :class:`PowerSampler` saw; per-GPU figures are averaged across the GPUs, and *timeline*
     holds every sample. *gpu_roles* and *worker_roles* give each GPU index and worker endpoint's vLLM
-    role (``server``, ``prefill`` or ``decode``) where the sampler was given the workers, and
-    *worker_gpus* each such endpoint's number of GPUs.
+    role (``server``, ``prefill`` or ``decode``) where the sampler was given the workers,
+    *worker_gpus* each such endpoint's number of GPUs, and *role_worker_gpus* each role's GPUs per
+    worker, the same for each of its workers, whether or not their endpoints were read.
     """
 
     samples: int = 0
@@ -248,6 +249,7 @@ class PowerSummary:
     gpu_roles: dict[int, str] = field(default_factory=dict)
     worker_roles: dict[str, str] = field(default_factory=dict)
     worker_gpus: dict[str, int] = field(default_factory=dict)
+    role_worker_gpus: dict[str, int] = field(default_factory=dict)
 
 
 class PowerSampler:
@@ -285,6 +287,7 @@ class PowerSampler:
         self._gpu_roles: dict[int, str] = {}
         self._worker_roles: dict[str, str] = {}
         self._worker_gpus: dict[str, int] = {}
+        self._role_worker_gpus: dict[str, int] = {}
 
     def _gpu_readings(self) -> list[GpuReading]:
         try:
@@ -351,6 +354,7 @@ class PowerSampler:
         known = {netloc: worker for worker in workers if (netloc := urlsplit(worker.url).netloc) in read}
         self._worker_roles = {netloc: worker.role for netloc, worker in known.items()}
         self._worker_gpus = {netloc: len(worker.gpus) for netloc, worker in known.items()}
+        self._role_worker_gpus = {worker.role: len(worker.gpus) for worker in workers}
         self._stop.clear()
         self._started = time.monotonic()
         self._timeline, self._limits, self._wall, self._errors = [], [], [], {}
@@ -381,4 +385,5 @@ class PowerSampler:
             gpu_roles=dict(self._gpu_roles),
             worker_roles=dict(self._worker_roles),
             worker_gpus=dict(self._worker_gpus),
+            role_worker_gpus=dict(self._role_worker_gpus),
         )

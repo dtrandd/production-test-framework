@@ -265,13 +265,13 @@ def _count(value: float) -> str:
 
 
 def handoff_rows(
-    stats: Sequence[WorkerKvStats], roles: Mapping[str, str], decode_gpus: int | None = None
+    stats: Sequence[WorkerKvStats], roles: Mapping[str, str], gpus_per_worker: int | None = None
 ) -> list[list[str]]:
     """
     The KV cache decode workers got from prefill as ``(measure, all decode GPUs, per decode GPU, per
     request)``; [] when there was none. vLLM counts the transfers on decode when it pulls and, when it
-    made none, on prefill, which pushed. Without *decode_gpus*, the total across the decode
-    workers, what depends on it is "-".
+    made none, on prefill, which pushed. Without *gpus_per_worker*, the GPUs of a decode worker,
+    what depends on it is "-".
     """
     decode = [w for w in stats if roles.get(w.endpoint) == "decode"]
     if not decode or not (mode := nixl_mode(stats, roles)):
@@ -288,6 +288,7 @@ def handoff_rows(
         return form(whole / parts) if parts else "-"
 
     tokens_per_gpu, gpu_data = "-", f"{moved / transfers / 1e9:.2f} GB per transfer"
+    decode_gpus = gpus_per_worker and gpus_per_worker * len(decode)
     if decode_gpus:
         tokens_per_gpu = f"{handed / len(decode):,.0f}"
         gpu_data = f"{moved / decode_gpus / 1e9:,.1f} GB, {gpu_data}"
@@ -373,7 +374,7 @@ def report_kv_cache(
     stats: Sequence[WorkerKvStats],
     roles: Mapping[str, str] | None = None,
     store: MooncakeStoreStats | None = None,
-    role_gpus: Mapping[str, int] | None = None,
+    role_worker_gpus: Mapping[str, int] | None = None,
     store_transfers: Sequence[StoreTransfers] | None = None,
     expected_hits: Callable[..., ExpectedHitRate] | None = None,
     worker_gpus: Mapping[str, int] | None = None,
@@ -383,11 +384,11 @@ def report_kv_cache(
     to D handoff; and a Mooncake *store*'s. Nothing without *stats* or *store*.
     *roles* maps a worker's ``host:port`` to its role, shown in its own column when the run is
     disaggregated; see :func:`worker_roles` for those it leaves out. *store_transfers* is what the
-    workers loaded and saved, where it was read before and after the run. *role_gpus* is how many GPUs
-    each role has in all. *expected_hits* adds the prefix cache hit rate it expects; see :func:`prefix_hit_rows`.
+    workers loaded and saved, where it was read before and after the run. *role_worker_gpus* is each
+    role's GPUs per worker. *expected_hits* adds the prefix cache hit rate it expects; see :func:`prefix_hit_rows`.
     *worker_gpus* is each worker's number of GPUs, by endpoint, where known.
     """
-    role_gpus = role_gpus or {}
+    role_worker_gpus = role_worker_gpus or {}
     roles = worker_roles(stats, roles)
     worker = ["role", "worker"] if roles else ["worker"]
     expiry = any(w.expired_kv is not None for w in stats)
@@ -408,9 +409,9 @@ def report_kv_cache(
         reporter.note(HIT_RATE_CAPTION)
     prefill = [w for w in stats if roles.get(w.endpoint) != "decode"]
     if expected_hits is not None and prefill:
-        gpus = role_gpus.get("prefill" if roles else "server", 0) // len(prefill)
+        per_worker = role_worker_gpus.get("prefill" if roles else "server")
         try:
-            hits = prefix_hit_rows(prefill, expected_hits, store, gpus or None)
+            hits = prefix_hit_rows(prefill, expected_hits, store, per_worker)
         except (OSError, ValueError) as exc:
             _log.warning("Could not estimate the prefix cache hit rate: %s", exc)
             reporter.note(f"{PREFIX_HIT_TITLE}: not estimated, since the trace could not be read ({exc}).")
@@ -424,7 +425,7 @@ def report_kv_cache(
             title=TRANSFER_TITLE,
         )
         reporter.note(TRANSFER_CAPTION)
-    if handoff := handoff_rows(stats, roles, role_gpus.get("decode")):
+    if handoff := handoff_rows(stats, roles, role_worker_gpus.get("decode")):
         reporter.table(["measure", "all decode GPUs", "per decode GPU", "per request"], handoff, title=HANDOFF_TITLE)
         reporter.note(HANDOFF_CAPTION)
     if store is None:

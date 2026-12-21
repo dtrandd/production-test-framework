@@ -7,7 +7,6 @@ metric it produced, and its plots, titled with the workload's name.
 
 import base64
 import html
-from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -508,7 +507,7 @@ def report_agentx_result(
                 workers,
                 roles,
                 mooncake_store_stats(agentx.artifact_dir),
-                Counter(power.gpu_roles.values()) if power else None,
+                power.role_worker_gpus if power else None,
                 store_transfers,
                 expected_hits,
                 worker_gpus=power.worker_gpus if power else None,
