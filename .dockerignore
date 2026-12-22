@@ -7,7 +7,6 @@ __pycache__
 README.docker.md
 scripts
 Dockerfile
-ansible/inventory
 
 # explicitly include files and directories here 
 # that may have been excluded by broader patterns

@@ -4,6 +4,7 @@
 from abc import ABC, abstractmethod
 from ipaddress import ip_interface
 
+from production_test_framework.switch.exceptions import SwitchAPIError
 from production_test_framework.switch.models import (
     FecEncoding,
     FlowControl,
@@ -16,6 +17,9 @@ from production_test_framework.switch.models import (
     SviAddress,
     Vlan,
 )
+
+# RFC 4861's default router lifetime, which switches advertise when none is configured.
+DEFAULT_ROUTER_LIFETIME = 1800
 
 
 class NetworkSwitch(ABC):
@@ -120,6 +124,23 @@ class NetworkSwitch(ABC):
         """
         ...
 
+    @abstractmethod
+    def ipv6_routing(self) -> bool:
+        """Whether the switch routes IPv6 between its own L3 interfaces, such as SVIs, in the default VRF.
+
+        Raises NotImplementedError on a switch the driver cannot read it from.
+        """
+        ...
+
+    @abstractmethod
+    def router_advertisement(self, vlan_id: str) -> int | None:
+        """The router lifetime, in seconds, of the router advertisements the VLAN's SVI sends.
+
+        None when it sends none, which includes an SVI without an IPv6 address. Raises
+        NotImplementedError on a switch the driver cannot read it from.
+        """
+        ...
+
 
 def parse_svi_address(address: SviAddress | str) -> SviAddress:
     """An SVI address from a string such as "10.0.0.1/24", which must carry its prefix length."""
@@ -144,3 +165,26 @@ def svi_address_from_config(running_config: str) -> SviAddress | None:
             except ValueError:
                 continue
     return None
+
+
+def router_lifetime_from_config(running_config: str, *, off: str, lifetime: str) -> int | None:
+    """The RA router lifetime from an SVI's CLI running config with defaults (EOS and NX-OS alike).
+
+    off starts the line that stops the RAs, such as "ipv6 nd suppress-ra", and lifetime the
+    line that sets the lifetime, such as "ipv6 nd ra-lifetime". None without an IPv6 address
+    or with the RAs off.
+    """
+    off_fields, lifetime_fields = off.split(), lifetime.split()
+    has_ipv6, sends, value = False, True, DEFAULT_ROUTER_LIFETIME
+    for line in running_config.splitlines():
+        fields = line.split()
+        if len(fields) >= 3 and fields[:2] == ["ipv6", "address"]:
+            has_ipv6 = True
+        elif fields[: len(off_fields)] == off_fields:
+            sends = False
+        elif len(fields) == len(lifetime_fields) + 1 and fields[:-1] == lifetime_fields:
+            try:
+                value = int(fields[-1])
+            except ValueError as exc:
+                raise SwitchAPIError(f"unexpected router lifetime in {line.strip()!r}") from exc
+    return value if has_ipv6 and sends else None

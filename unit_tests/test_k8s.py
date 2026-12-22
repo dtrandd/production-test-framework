@@ -14,6 +14,8 @@ import pytest
 
 from production_test_framework.config import LGTMConfig
 from production_test_framework.k8s import (
+    ArgoApplication,
+    ArgoSource,
     ContainerFailure,
     KubectlPortForwarder,
     KubernetesClient,
@@ -685,9 +687,10 @@ class TestKubernetesClientWorkloadState:
         result = k8s_client.replace_deployment_volume("ns", "app", spec, timeout=90)
 
         assert result.success is True
-        patch_args = mock_ssh.run_kubectl.call_args_list[1].args[0]
-        assert patch_args.startswith("patch deployment app -n ns --type=json -p ")
-        patch = json.loads(shlex.split(patch_args)[-1])
+        patch_call = mock_ssh.run_kubectl.call_args_list[1]
+        assert patch_call.args[0] == "patch deployment app -n ns --type=json --patch-file=/dev/stdin"
+        assert patch_call.kwargs["timeout"] == 60
+        patch = json.loads(patch_call.kwargs["stdin_data"])
         assert patch == [
             {"op": "test", "path": "/spec/template/spec/volumes/1/name", "value": "data"},
             {"op": "replace", "path": "/spec/template/spec/volumes/1", "value": spec},
@@ -1887,3 +1890,259 @@ class TestKubernetesClientContainerFailures:
 
     def test_container_failure_is_a_value(self):
         assert ContainerFailure("a", "b", "c", "OOMKilled", 1) == ContainerFailure("a", "b", "c", "OOMKilled", 1)
+
+
+class TestArgoAndAccess:
+    """Tests for Argo CD Applications, ConfigMaps and kubectl auth can-i."""
+
+    @pytest.fixture
+    def mock_ssh(self):
+        ssh = MagicMock()
+        ssh.run_kubectl = MagicMock()
+        return ssh
+
+    @pytest.fixture
+    def k8s_client(self, lgtm_config, mock_ssh):
+        return KubernetesClient(lgtm_config, ssh=mock_ssh)
+
+    @staticmethod
+    def _ok(payload) -> CommandResult:
+        return CommandResult(returncode=0, stdout=json.dumps(payload), stderr="")
+
+    def test_applications_parse_single_and_multi_source(self, k8s_client, mock_ssh):
+        items = [
+            {
+                "metadata": {"name": "topos"},
+                "spec": {
+                    "sources": [
+                        {"repoURL": "registry.example", "chart": "org/topos", "targetRevision": "1.8.4"},
+                        {"repoURL": "https://git.example/gitops.git", "targetRevision": "main", "ref": "values"},
+                    ]
+                },
+                "status": {"sync": {"status": "Synced"}, "health": {"status": "Healthy"}},
+            },
+            {
+                "metadata": {"name": "crds"},
+                "spec": {"source": {"repoURL": "https://git.example/crds", "path": "crd", "targetRevision": "v1"}},
+                "status": {"sync": {"status": "OutOfSync"}, "health": {"status": "Progressing"}},
+            },
+        ]
+        mock_ssh.run_kubectl.return_value = self._ok({"items": items})
+
+        apps, result = k8s_client.argocd_applications("argocd")
+
+        assert result.success
+        assert mock_ssh.run_kubectl.call_args[0][0] == "get applications.argoproj.io -n argocd -o json"
+        assert apps == [
+            ArgoApplication(
+                name="topos",
+                sync_status="Synced",
+                health_status="Healthy",
+                sources=(
+                    ArgoSource(repo_url="registry.example", target_revision="1.8.4", chart="org/topos"),
+                    ArgoSource(repo_url="https://git.example/gitops.git", target_revision="main"),
+                ),
+            ),
+            ArgoApplication(
+                name="crds",
+                sync_status="OutOfSync",
+                health_status="Progressing",
+                sources=(ArgoSource(repo_url="https://git.example/crds", target_revision="v1", path="crd"),),
+            ),
+        ]
+        assert apps[0].is_synced and apps[0].is_healthy
+        assert not apps[1].is_synced and not apps[1].is_healthy
+
+    @pytest.mark.parametrize(
+        "item, expected",
+        [
+            ({}, (False, None, None)),
+            ({"operation": {"sync": {"revision": "v2"}}}, (True, None, None)),
+            (
+                {"status": {"operationState": {"phase": "Running", "operation": {"sync": {"revision": "v2"}}}}},
+                (True, "Running", "v2"),
+            ),
+            (
+                {"status": {"operationState": {"phase": "Succeeded", "operation": {"sync": {"revision": "v2"}}}}},
+                (False, "Succeeded", "v2"),
+            ),
+        ],
+    )
+    def test_application_operation(self, k8s_client, mock_ssh, item, expected):
+        mock_ssh.run_kubectl.return_value = self._ok({"items": [{"metadata": {"name": "root"}, **item}]})
+        (app,), _ = k8s_client.argocd_applications("argocd")
+        assert (app.operation_in_progress, app.operation_phase, app.operation_revision) == expected
+
+    def test_application_without_status_is_unknown(self, k8s_client, mock_ssh):
+        mock_ssh.run_kubectl.return_value = self._ok({"items": [{"metadata": {"name": "new"}, "spec": {}}]})
+        (app,), _ = k8s_client.argocd_applications("argocd")
+        assert (app.sync_status, app.health_status, app.sources) == ("Unknown", "Unknown", ())
+
+    def test_applications_empty_on_failure(self, k8s_client, mock_ssh):
+        failure = CommandResult(returncode=1, stdout="", stderr="forbidden")
+        mock_ssh.run_kubectl.return_value = failure
+        assert k8s_client.argocd_applications("argocd") == ([], failure)
+
+    def test_get_configmap(self, k8s_client, mock_ssh):
+        payload = {"kind": "ConfigMap", "data": {"version": "1.2.3"}}
+        mock_ssh.run_kubectl.return_value = self._ok(payload)
+        configmap, result = k8s_client.get_configmap("version", "argocd")
+        assert configmap == payload
+        assert result.success
+        assert mock_ssh.run_kubectl.call_args[0][0] == "get configmap version -n argocd -o json"
+
+    def test_get_configmap_empty_on_failure(self, k8s_client, mock_ssh):
+        mock_ssh.run_kubectl.return_value = CommandResult(returncode=1, stdout="", stderr="NotFound")
+        configmap, result = k8s_client.get_configmap("version", "argocd")
+        assert configmap == {}
+        assert result.stderr == "NotFound"
+
+    @pytest.mark.parametrize(
+        ("args", "kwargs", "expected"),
+        [
+            (("list", "pods"), {}, "auth can-i list pods --all-namespaces"),
+            (("get", "secret/auth", "ns"), {}, "auth can-i get secret/auth -n ns"),
+            (
+                ("create", "pods", "ns"),
+                {"subresource": "portforward"},
+                "auth can-i create pods -n ns --subresource=portforward",
+            ),
+        ],
+    )
+    def test_can_i_command(self, k8s_client, mock_ssh, args, kwargs, expected):
+        answer = CommandResult(returncode=0, stdout="yes\n", stderr="")
+        mock_ssh.run_kubectl.return_value = answer
+        assert k8s_client.can_i(*args, **kwargs) == (True, answer)
+        assert mock_ssh.run_kubectl.call_args[0][0] == expected
+
+    @pytest.mark.parametrize(
+        "result",
+        [
+            CommandResult(returncode=1, stdout="no", stderr=""),
+            CommandResult(returncode=1, stdout="", stderr="connection refused"),
+        ],
+    )
+    def test_can_i_false_unless_yes(self, k8s_client, mock_ssh, result):
+        mock_ssh.run_kubectl.return_value = result
+        # The result tells a denial ("no") from a kubectl failure.
+        assert k8s_client.can_i("delete", "pods", "ns") == (False, result)
+
+
+class TestPatchAndSync:
+    """Tests for patch, argocd_sync and a client's own kubeconfig."""
+
+    @pytest.fixture
+    def mock_ssh(self):
+        ssh = MagicMock()
+        ssh.run_kubectl = MagicMock(return_value=CommandResult(returncode=0, stdout="patched", stderr=""))
+        return ssh
+
+    @pytest.fixture
+    def k8s_client(self, lgtm_config, mock_ssh):
+        return KubernetesClient(lgtm_config, ssh=mock_ssh)
+
+    def test_patch_sends_the_patch_on_stdin(self, k8s_client, mock_ssh):
+        result = k8s_client.patch("secret", "auth", "mc", {"stringData": {"password": "s3cret"}})
+
+        assert result.success
+        args, kwargs = mock_ssh.run_kubectl.call_args
+        assert args[0] == "patch secret auth -n mc --type=merge --patch-file=/dev/stdin"
+        assert "s3cret" not in args[0]
+        assert json.loads(kwargs["stdin_data"]) == {"stringData": {"password": "s3cret"}}
+
+    def test_json_patch(self, k8s_client, mock_ssh):
+        ops = [{"op": "remove", "path": "/data/issuer-url"}]
+        k8s_client.patch("secret", "auth", "mc", ops, patch_type="json")
+        args, kwargs = mock_ssh.run_kubectl.call_args
+        assert "--type=json" in args[0]
+        assert json.loads(kwargs["stdin_data"]) == ops
+
+    def _app(self, mock_ssh, application, patched="patched"):
+        mock_ssh.run_kubectl.side_effect = [
+            CommandResult(returncode=0, stdout=json.dumps(application), stderr=""),
+            CommandResult(returncode=0, stdout=patched, stderr=""),
+        ]
+
+    def test_argocd_sync_sets_the_operation(self, k8s_client, mock_ssh):
+        self._app(mock_ssh, {"spec": {"syncPolicy": {"syncOptions": ["CreateNamespace=true"]}}})
+        assert k8s_client.argocd_sync("root", "argocd", revision="release/1.0").success
+
+        get, patch_call = mock_ssh.run_kubectl.call_args_list
+        assert get.args[0] == "get applications.argoproj.io root -n argocd -o json"
+        assert (
+            patch_call.args[0] == "patch applications.argoproj.io root -n argocd --type=merge --patch-file=/dev/stdin"
+        )
+        assert json.loads(patch_call.kwargs["stdin_data"]) == {
+            "operation": {
+                "initiatedBy": {"username": "production-test-framework"},
+                "sync": {"syncOptions": ["CreateNamespace=true"], "revision": "release/1.0"},
+            }
+        }
+
+    def test_argocd_sync_options_replace_the_apps(self, k8s_client, mock_ssh):
+        self._app(mock_ssh, {"spec": {"syncPolicy": {"syncOptions": ["CreateNamespace=true"]}}})
+        k8s_client.argocd_sync("root", "argocd", sync_options=("ServerSideApply=true",))
+        sync = json.loads(mock_ssh.run_kubectl.call_args.kwargs["stdin_data"])["operation"]["sync"]
+        assert sync == {"syncOptions": ["ServerSideApply=true"]}
+
+    def test_argocd_sync_without_options_or_revision(self, k8s_client, mock_ssh):
+        self._app(mock_ssh, {"spec": {}})
+        k8s_client.argocd_sync("root", "argocd")
+        assert json.loads(mock_ssh.run_kubectl.call_args.kwargs["stdin_data"])["operation"]["sync"] == {}
+
+    def test_argocd_sync_with_prune(self, k8s_client, mock_ssh):
+        self._app(mock_ssh, {"spec": {}})
+        k8s_client.argocd_sync("root", "argocd", revision="v2", prune=True)
+        sync = json.loads(mock_ssh.run_kubectl.call_args.kwargs["stdin_data"])["operation"]["sync"]
+        assert sync == {"revision": "v2", "prune": True}
+
+    @pytest.mark.parametrize(
+        "application",
+        [
+            {"operation": {"sync": {}}},
+            {"status": {"operationState": {"phase": "Running"}}},
+            {"status": {"operationState": {"phase": "Terminating"}}},
+        ],
+    )
+    def test_argocd_sync_refuses_an_operation_in_progress(self, k8s_client, mock_ssh, application):
+        self._app(mock_ssh, application)
+        result = k8s_client.argocd_sync("root", "argocd")
+        assert (result.success, result.stderr) == (False, "another operation is in progress on root")
+        assert mock_ssh.run_kubectl.call_count == 1
+
+    def test_argocd_sync_when_the_app_cannot_be_read(self, k8s_client, mock_ssh):
+        denied = CommandResult(returncode=1, stdout="", stderr="Error from server (Forbidden)")
+        mock_ssh.run_kubectl.return_value = denied
+        assert k8s_client.argocd_sync("root", "argocd") == denied
+        assert mock_ssh.run_kubectl.call_count == 1
+
+    def test_patch_rejects_an_unknown_type(self, k8s_client, mock_ssh):
+        with pytest.raises(ValueError, match="patch_type must be one of merge, json, strategic"):
+            k8s_client.patch("secret", "auth", "mc", {}, patch_type="merge --dry-run=server")
+        mock_ssh.run_kubectl.assert_not_called()
+
+    def test_patch_quotes_the_target(self, k8s_client, mock_ssh):
+        k8s_client.patch("secret", "auth; rm -rf /", "mc", {})
+        assert mock_ssh.run_kubectl.call_args.args[0].startswith("patch secret 'auth; rm -rf /' -n mc ")
+
+    def test_local_client_uses_its_kubeconfig(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("KUBECONFIG", "/other/config")
+        client = KubernetesClient(LGTMConfig(host="localhost"), ssh=MagicMock(), kubeconfig=tmp_path / "deployer")
+        with patch("production_test_framework.k8s.run_command") as run:
+            run.return_value = CommandResult(returncode=0, stdout="", stderr="")
+            client.patch("secret", "auth", "mc", {})
+        cmd = run.call_args[0][0]
+        assert cmd[:3] == ["kubectl", "--kubeconfig", str(tmp_path / "deployer")]
+        assert run.call_args.kwargs["stdin_data"] == "{}"
+
+    def test_kubeconfig_rejected_for_a_remote_host(self, lgtm_config):
+        with pytest.raises(ValueError, match="kubeconfig is only supported for localhost"):
+            KubernetesClient(lgtm_config, ssh=MagicMock(), kubeconfig="/path/deployer")
+
+    def test_local_client_without_kubeconfig_is_unchanged(self, monkeypatch):
+        monkeypatch.setenv("KUBECONFIG", "/other/config")
+        client = KubernetesClient(LGTMConfig(host="localhost"), ssh=MagicMock())
+        with patch("production_test_framework.k8s.run_command") as run:
+            run.return_value = CommandResult(returncode=0, stdout="", stderr="")
+            client.can_i("get", "pods", "ns")
+        assert run.call_args[0][0][:2] == ["kubectl", "auth"]

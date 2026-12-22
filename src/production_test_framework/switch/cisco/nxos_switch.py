@@ -18,6 +18,8 @@ Only the commands backing the ``NetworkSwitch`` interface are wrapped:
     set_port_fec          -> interface <id> ; fec <mode> / no fec
     svi_address           -> show running-config interface vlan<id>
     set_svi_address       -> interface vlan<id> ; ip[v6] address ... / no interface vlan<id>
+    ipv6_routing          -> none: NX-OS has no switch-wide setting, always True
+    router_advertisement  -> show running-config interface vlan<id> all
 
 Requires NX-API enabled on the switch (``feature nxapi``), ``feature lldp`` for
 lldp_neighbors and ``feature interface-vlan`` for SVIs.
@@ -46,6 +48,7 @@ from production_test_framework.switch.models import (
 from production_test_framework.switch.network_switch import (
     NetworkSwitch,
     parse_svi_address,
+    router_lifetime_from_config,
     svi_address_from_config,
 )
 from production_test_framework.switch.port_sort import cisco_port_id_sort_key
@@ -114,6 +117,20 @@ class CiscoNxosSwitch(NetworkSwitch):
     @property
     def flow_control(self) -> FlowControl:
         raise NotImplementedError("flow control is not supported on Cisco NX-OS yet")
+
+    def ipv6_routing(self) -> bool:
+        """True: NX-OS routes IPv6 on every L3 interface, with no switch-wide setting."""
+        return True
+
+    def router_advertisement(self, vlan_id: str) -> int | None:
+        """From the SVI's running config with defaults. NX-OS refuses to show an SVI that doesn't exist."""
+        try:
+            config = self._run_text(f"show running-config interface vlan{vlan_id} all")
+        except SwitchAPIError as exc:
+            if "Invalid range" in str(exc):
+                return None
+            raise
+        return router_lifetime_from_config(config, off="ipv6 nd suppress-ra", lifetime="ipv6 nd ra-lifetime")
 
     def port(self, port_id: str) -> Port:
         rows = _rows(self._run_show(f"show interface {port_id}"), "TABLE_interface", "ROW_interface")

@@ -41,7 +41,6 @@ vendor-neutral:
 | GPU collectives benchmarking | `nccl-tests` CLI + MPI launcher (`mpirun`) | (nccl-tests / Open MPI) |
 | Telemetry | OTLP over gRPC (OpenTelemetry) | `opentelemetry-*` |
 | Metrics query | Prometheus/Mimir HTTP API | `requests` |
-| Configuration mgmt | Ansible playbooks | `ansible-core` |
 
 The NVIDIA Cumulus switch driver, for example, talks to the switch exclusively over
 the **open NVUE REST API** — not a proprietary SDK. This keeps drivers swappable and
@@ -61,7 +60,6 @@ Runtime dependencies (see [`pyproject.toml`](pyproject.toml)):
 | --- | --- |
 | `paramiko` | SSH transport and command execution |
 | `requests` | HTTP/REST clients (NVUE, vLLM, Mimir) |
-| `ansible-core` | Runs the playbooks under [`ansible/`](ansible/) |
 | `locust` | Load generation |
 | `opentelemetry-api` / `-sdk` / `-exporter-otlp-proto-grpc` | OTLP metrics emission |
 | `qase-pytest` | Qase TestOps test reporting |
@@ -291,7 +289,6 @@ Provide these to the container (via a mounted `.env` or `-e` flags). See
 | `REMOTE_USER` | SSH username for the target host |
 | `REMOTE_HOST` | Target cluster hostname/IP |
 | `CLUSTER` | Cluster name |
-| `ANSIBLE_INVENTORY_FILE` | Path to the Ansible inventory |
 | `TESTS_DIR` | Test directory override (optional) |
 | `QASE_TESTOPS_API_TOKEN` | Qase reporting token (optional) |
 

@@ -16,6 +16,7 @@ import pytest
 from production_test_framework.docker import (
     CONTAINER_LABEL,
     docker_argv,
+    docker_available,
     force_remove_container,
     label_args,
     list_containers_by_label,
@@ -1310,6 +1311,32 @@ class TestForceRemoveContainer:
         args = label_args("c", {"suite": "profiler_otel"})
         assert args[:2] == ["--label", f"{CONTAINER_LABEL}=c"]
         assert args[2:] == ["--label", "suite=profiler_otel"]
+
+
+class TestDockerAvailable:
+    """Tests for docker_available."""
+
+    def test_true_when_docker_info_succeeds(self):
+        with patch("production_test_framework.docker.subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+            assert docker_available() is True
+        assert run.call_args[0][0] == ["docker", "info"]
+
+    def test_sudo(self):
+        with patch("production_test_framework.docker.subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+            docker_available(sudo=True)
+        assert run.call_args[0][0] == ["sudo", "docker", "info"]
+
+    def test_false_when_daemon_refuses(self):
+        with patch("production_test_framework.docker.subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess([], 1, stdout="", stderr="permission denied")
+            assert docker_available() is False
+
+    @pytest.mark.parametrize("error", [OSError, subprocess.TimeoutExpired("docker", 15)])
+    def test_false_when_docker_missing_or_hangs(self, error):
+        with patch("production_test_framework.docker.subprocess.run", side_effect=error):
+            assert docker_available() is False
 
 
 class TestContainerLabelSweep:

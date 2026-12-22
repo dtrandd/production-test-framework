@@ -57,12 +57,6 @@ RUN uv python install 3.14
 # Copy framework (current context = repo root)
 COPY --chown=$USERNAME:$USERNAME . ./framework/
 
-# Setup an ansible.cfg file to use the SSH agent for SSH connections
-RUN <<EOF
-echo "[ssh_connection]" > /home/${USERNAME}/.ansible.cfg
-echo "ssh_args = -o ForwardAgent=yes -o ControlMaster=auto -o ControlPersist=60s -o ControlPath=/tmp/ansible-ssh-%h-%p-%r -o StrictHostKeyChecking=accept-new" >> /home/${USERNAME}/.ansible.cfg
-EOF
-
 WORKDIR /app/framework
 
 # Optional: set at image build time when .git is unavailable (e.g. trimmed context).
@@ -75,9 +69,7 @@ RUN uv venv --clear && uv sync --all-packages --compile-bytecode && uv cache cle
 
 # create a .env file in the framework directory
 RUN <<EOF
-echo "ANSIBLE_HOME=${ANSIBLE_HOME:-/app/framework/ansible}" > .env
-echo "ANSIBLE_INVENTORY_FILE=${ANSIBLE_INVENTORY_FILE:-/app/framework/ansible/inventory.ini}" >> .env
-echo "REMOTE_HOST=${REMOTE_HOST:-localhost}" >> .env
+echo "REMOTE_HOST=${REMOTE_HOST:-localhost}" > .env
 echo "CLUSTER=${CLUSTER:-production-test-cluster}" >> .env
 echo "REMOTE_USER=${REMOTE_USER:-appuser}" >> .env
 EOF

@@ -129,3 +129,38 @@ def test_run_text_without_a_message_raises() -> None:
     switch._session.post.return_value = response
     with pytest.raises(SwitchAPIError, match="unexpected NX-API response"):
         switch._run_text("show running-config interface Ethernet1/1")
+
+
+def test_ipv6_routing_is_always_on() -> None:
+    switch = _switch()
+    assert switch.ipv6_routing() is True
+    switch._run_text.assert_not_called()
+
+
+_IPV6_SVI = ("interface Vlan100", "  no shutdown", "  ipv6 address fd00::1/64")
+
+
+@pytest.mark.parametrize(
+    ("lines", "expected"),
+    [
+        ((*_IPV6_SVI, "  no ipv6 nd suppress-ra", "  ipv6 nd ra-lifetime 1800"), 1800),
+        ((*_IPV6_SVI, "  ipv6 nd ra-lifetime 600"), 600),
+        ((*_IPV6_SVI, "  ipv6 nd ra-lifetime 0"), 0),
+        (_IPV6_SVI, 1800),
+        ((*_IPV6_SVI, "  ipv6 nd suppress-ra", "  ipv6 nd ra-lifetime 1800"), None),
+        (("interface Vlan100", "  ip address 10.0.0.1/24", "  ipv6 nd ra-lifetime 1800"), None),
+    ],
+)
+def test_router_advertisement_reads_running_config_with_defaults(lines: tuple[str, ...], expected: int | None) -> None:
+    switch = _switch(_running(*lines))
+    assert switch.router_advertisement("100") == expected
+    switch._run_text.assert_called_once_with("show running-config interface vlan100 all")
+
+
+def test_router_advertisement_without_svi_is_none() -> None:
+    assert _switch(SwitchAPIError("NX-API error: Invalid range")).router_advertisement("100") is None
+
+
+def test_router_advertisement_rejects_an_unreadable_lifetime() -> None:
+    with pytest.raises(SwitchAPIError, match="router lifetime"):
+        _switch(_running(*_IPV6_SVI, "  ipv6 nd ra-lifetime soon")).router_advertisement("100")

@@ -10,7 +10,6 @@ license = { text = "FSL-1.1-ALv2" }
 requires-python = ">=3.14"
 dependencies = [
     "docopt>=0.6.2",
-    "ansible-core>=2.14",
     "paramiko>=3.0",
     "requests>=2.28",
     "locust>=2.0",

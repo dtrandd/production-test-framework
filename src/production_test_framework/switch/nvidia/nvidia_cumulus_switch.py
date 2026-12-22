@@ -27,7 +27,7 @@ from production_test_framework.switch.models import (
     SviAddress,
     Vlan,
 )
-from production_test_framework.switch.network_switch import NetworkSwitch, parse_svi_address
+from production_test_framework.switch.network_switch import DEFAULT_ROUTER_LIFETIME, NetworkSwitch, parse_svi_address
 from production_test_framework.switch.nvidia.nvue_paths import (
     BRIDGE_DOMAIN,
     BRIDGE_DOMAIN_MAC_TABLE_PATH,
@@ -67,9 +67,12 @@ _SWP_PREFIX = "swp"
 # NVUE spells the bridge learning key "on"/"off" before 5.15 and "enabled"/"disabled" from it.
 _LEARNING_VALUES = {"on": True, "enabled": True, "off": False, "disabled": False}
 
-# Same release split for RoCE: "enable": "on" before 5.15, "state": "enabled" from it.
-_ROCE_STATE_KEYS = ("state", "enable")
-_ROCE_ON_VALUES = frozenset({"on", "enabled"})
+# Same release split for RoCE, neighbor discovery and RAs: "enable": "on" before 5.15, "state": "enabled" from it.
+_STATE_KEYS = ("state", "enable")
+_ON_VALUES = frozenset({"on", "enabled"})
+
+# 5.15 moved IPv6 from the "ip" container to "ipv6".
+_IPV6_KEYS = ("ipv6", "ip")
 
 # The RoCE mode that carries PFC. NVUE defaults to it, so a missing mode counts as lossless.
 _ROCE_MODE_LOSSLESS = "lossless"
@@ -260,6 +263,32 @@ class NvidiaCumulusSwitch(NetworkSwitch):
             key=lambda a: (a.version, a),
         )
         return parsed[0] if parsed else None
+
+    def ipv6_routing(self) -> bool:
+        """True: Cumulus routes IPv6 on every L3 interface, with no switch-wide setting."""
+        return True
+
+    def router_advertisement(self, vlan_id: str) -> int | None:
+        """From the SVI's applied config. Cumulus sends no RAs unless they are turned on, and none
+        with neighbor discovery turned off."""
+        body = self._applied_config_or_none(svi_path(vlan_id)) or {}
+        families = [f for f in (body.get(key) for key in _IPV6_KEYS) if isinstance(f, dict)]
+        addresses = [a for f in families if isinstance(f.get("address"), dict) for a in f["address"]]
+        parsed = (_parse_address(value) for value in addresses)
+        if not any(a is not None and a.version == 6 and not a.ip.is_link_local for a in parsed):
+            return None
+        for family in families:
+            discovery = family.get("neighbor-discovery")
+            if not isinstance(discovery, dict) or _state_of(discovery) not in (None, *_ON_VALUES):
+                continue
+            ra = discovery.get("router-advertisement")
+            if not isinstance(ra, dict) or _state_of(ra) not in _ON_VALUES:
+                continue
+            lifetime = ra.get("lifetime", DEFAULT_ROUTER_LIFETIME)
+            if isinstance(lifetime, bool) or not isinstance(lifetime, int):
+                raise SwitchAPIError(f"unexpected router lifetime {lifetime!r} on vlan{vlan_id}")
+            return lifetime
+        return None
 
     def set_svi_address(self, vlan_id: str, address: SviAddress | str | None) -> None:
         """Make address the SVI's only address, or remove the SVI for None, in one changeset."""
@@ -496,8 +525,8 @@ class NvidiaCumulusSwitch(NetworkSwitch):
     @staticmethod
     def _roce_lossless(body: dict[str, Any]) -> bool:
         """True when RoCE is on in lossless mode. RoCE in another mode brings no PFC, so it does not count."""
-        state = next((body[key] for key in _ROCE_STATE_KEYS if key in body), None)
-        if state not in _ROCE_ON_VALUES:
+        state = _state_of(body)
+        if state not in _ON_VALUES:
             return False
         mode = body.get("mode")
         return mode is None or mode == _ROCE_MODE_LOSSLESS
@@ -584,3 +613,8 @@ def _parse_address(value: str) -> SviAddress | None:
         return ip_interface(value)
     except ValueError:
         return None
+
+
+def _state_of(container: dict[str, Any]) -> Any:
+    """A container's on/off value under either release's key; None when neither is set."""
+    return next((container[key] for key in _STATE_KEYS if key in container), None)

@@ -3,10 +3,6 @@
 .env.*
 # env.example is committed as the template
 
-# Ansible inventories (use example files; real inventories are local)
-ansible/inventory.ini
-ansible/inventory-single-node.ini
-
 # Docker build artifact (legacy; no longer used)
 .monorepo-files/
 

@@ -4,6 +4,7 @@
 """Unit tests for helper module."""
 
 import os
+import socket
 import threading
 import time
 from unittest.mock import MagicMock, patch
@@ -16,6 +17,7 @@ from production_test_framework.helper import (
     fitted_rise,
     get_mimir_base_url,
     is_localhost,
+    local_port_in_use,
     parallel_map,
     ping,
     poll_until,
@@ -217,6 +219,22 @@ class TestCheckTcpConnectivity:
             check_tcp_connectivity("localhost", 80, timeout=10.0)
 
             mock_sock.settimeout.assert_called_once_with(10.0)
+
+
+class TestLocalPortInUse:
+    """Tests for local_port_in_use, against real sockets."""
+
+    def test_listening_port_is_in_use(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen()
+            assert local_port_in_use(server.getsockname()[1], host="127.0.0.1") is True
+
+    def test_closed_port_is_free(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        assert local_port_in_use(port, host="127.0.0.1") is False
 
 
 class TestParallelMap:

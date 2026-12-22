@@ -289,6 +289,18 @@ def check_tcp_connectivity(
         return False
 
 
+def local_port_in_use(port: int, host: str = "0.0.0.0") -> bool:
+    """True when a TCP port on this machine is already taken, so a server could not bind it."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        # Lets a port held only by TIME_WAIT connections count as free.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((host, port))
+        except OSError:
+            return True
+    return False
+
+
 def wait_for_tcp_connectivity(host: str, port: int, timeout: float = 30) -> bool:
     """Wait for TCP connectivity to a host:port."""
     poll_interval = 0.5
