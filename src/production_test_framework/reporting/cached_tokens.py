@@ -6,7 +6,7 @@ returned with every answer of an aiperf run.
 """
 
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -14,7 +14,15 @@ from .charts import scatter_figure
 from .formatting import format_number
 from .sessions import percentile
 
-__all__ = ["CachedRequest", "cached_requests", "cached_ttft_figure", "cached_ttft_rows", "report_cached_ttft"]
+__all__ = [
+    "CachedRequest",
+    "cached_requests",
+    "cached_ttft_figure",
+    "cached_ttft_rows",
+    "grouped_ttft_rows",
+    "report_cached_ttft",
+    "report_grouped_ttft",
+]
 
 TITLE = "TTFT by cached prompt tokens"
 NO_USAGE = (
@@ -25,16 +33,17 @@ NO_USAGE = (
 
 @dataclass(frozen=True)
 class CachedRequest:
-    """A finished request: seconds into the run it was sent, its TTFT in ms, its prompt and cached tokens."""
+    """A finished request: seconds into the run it was sent, TTFT in ms, prompt and cached tokens, and session."""
 
     sent_s: float
     ttft_ms: float
     prompt_tokens: int
     cached_tokens: int
+    session: str = ""
 
 
-def _cached_request(line: str) -> tuple[int, float, int, int | None] | None:
-    """``(sent ns, TTFT, prompt tokens, cached tokens)`` of a profiling record that reported usage, else None."""
+def _cached_request(line: str) -> tuple[int, float, int, int | None, str] | None:
+    """``(sent ns, TTFT, prompt, cached tokens, session)`` of a profiling record that reported usage, else None."""
     try:
         record = json.loads(line)
         meta, metrics = record.get("metadata") or {}, record.get("metrics") or {}
@@ -45,7 +54,7 @@ def _cached_request(line: str) -> tuple[int, float, int, int | None] | None:
         sent = meta.get("request_start_ns")
         if meta.get("benchmark_phase") == "warmup" or None in (sent, *values[:2]):
             return None
-        return int(sent), float(values[0]), int(values[1]), values[2]
+        return int(sent), float(values[0]), int(values[1]), values[2], str(meta.get("conversation_id") or "")
     except ValueError, TypeError, AttributeError:
         return None
 
@@ -57,7 +66,7 @@ def cached_requests(profile_export: Path) -> list[CachedRequest]:
     when no request reported a cached token count: then the server does not report them, as older
     vLLMs leave the count out of a miss but not of a hit.
     """
-    found: list[tuple[int, float, int, int | None]] = []
+    found: list[tuple[int, float, int, int | None, str]] = []
     try:
         with profile_export.open(encoding="utf-8") as lines:
             for line in lines:
@@ -65,10 +74,13 @@ def cached_requests(profile_export: Path) -> list[CachedRequest]:
                     found.append(request)
     except OSError:
         return []
-    if all(cached is None for *_, cached in found):
+    if all(cached is None for *_, cached, _ in found):
         return []
     start = min(sent for sent, *_ in found)
-    return [CachedRequest((sent - start) / 1e9, ttft, prompt, int(cached or 0)) for sent, ttft, prompt, cached in found]
+    return [
+        CachedRequest((sent - start) / 1e9, ttft, prompt, int(cached or 0), session)
+        for sent, ttft, prompt, cached, session in found
+    ]
 
 
 def cached_ttft_rows(requests: Sequence[CachedRequest], block: int) -> list[list[str]]:
@@ -140,3 +152,46 @@ def report_cached_ttft(reporter, profile_export: Path, block: int) -> None:
         "in the plot by when sent."
     )
     reporter.figure(cached_ttft_figure(requests, block), title=f"{TITLE}, per request", data_tables=(TITLE,))
+
+
+def grouped_ttft_rows(
+    requests: Sequence[CachedRequest], group_of: Callable[[str], str], reusable: Mapping[str, float | None]
+) -> list[list[str]]:
+    """
+    One row per group of *reusable*, the share of its prompt tokens an earlier request sent, then the share
+    found cached. *group_of* names the group of a request's session.
+    """
+    rows = []
+    for group, share in reusable.items():
+        found = [request for request in requests if group_of(request.session) == group]
+        if not found:
+            continue
+        prompt = sum(request.prompt_tokens for request in found)
+        cached = sum(request.cached_tokens for request in found)
+        ttfts = [request.ttft_ms for request in found]
+        rows.append(
+            [
+                group,
+                format_number(len(found)),
+                format_number(round(prompt / len(found))),
+                "-" if share is None else f"{share:.1%}",
+                f"{cached / prompt:.1%}" if prompt else "-",
+                *(format_number(round(percentile(ttfts, q) or 0)) for q in (0.5, 0.9)),
+            ]
+        )
+    return rows
+
+
+def report_grouped_ttft(
+    reporter, profile_export: Path, label: str, group_of: Callable[[str], str], reusable: Mapping[str, float | None]
+) -> None:
+    """A table of cached prompt tokens and TTFT by *label*, or how to have the server report cached tokens."""
+    requests = cached_requests(profile_export)
+    if not requests:
+        reporter.note(NO_USAGE)
+        return
+    reporter.table(
+        [label, "requests", "prompt tokens, mean", "reusable", "cached", "TTFT p50 (ms)", "TTFT p90 (ms)"],
+        grouped_ttft_rows(requests, group_of, reusable),
+        title=f"Cached prompt tokens and TTFT by {label}",
+    )

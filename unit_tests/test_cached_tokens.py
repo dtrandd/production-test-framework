@@ -11,7 +11,9 @@ from production_test_framework.reporting.cached_tokens import (
     CachedRequest,
     cached_requests,
     cached_ttft_rows,
+    grouped_ttft_rows,
     report_cached_ttft,
+    report_grouped_ttft,
 )
 
 
@@ -68,3 +70,26 @@ def test_the_report_has_the_table_and_the_plot(tmp_path):
     report_cached_ttft(reporter, _export(tmp_path, _record(0, 900, 1000, 0), _record(1, 90, 1000, 1000)), 512)
     reporter.table.assert_called_once()
     assert reporter.figure.call_args.args[0].count("<svg") == 3
+
+
+def test_rows_by_the_group_of_each_requests_session():
+    requests = [
+        CachedRequest(0, 900, 1000, 0, "aider-000"),
+        CachedRequest(1, 100, 3000, 3000, "aider-001"),
+        CachedRequest(2, 50, 10, 0, "memgpt-000"),
+    ]
+    reusable = {"memgpt": None, "aider": 0.8, "miniswe": 0.9}
+    assert grouped_ttft_rows(requests, lambda session: session.split("-")[0], reusable) == [
+        ["memgpt", "1", "10", "-", "0.0%", "50", "50"],
+        ["aider", "2", "2,000", "80.0%", "75.0%", "500", "820"],
+    ]
+
+
+def test_the_grouped_report_reads_the_sessions_or_says_why_not(tmp_path):
+    reporter = MagicMock()
+    record = _record(0, 900, 1000, 500)
+    record["metadata"]["conversation_id"] = "aider-000"
+    report_grouped_ttft(reporter, _export(tmp_path, record), "agent", lambda name: name[:5], {"aider": 0.5})
+    assert reporter.table.call_args.args[1] == [["aider", "1", "1,000", "50.0%", "50.0%", "900", "900"]]
+    report_grouped_ttft(reporter, tmp_path / "missing.jsonl", "agent", str, {})
+    reporter.note.assert_called_once_with(NO_USAGE)

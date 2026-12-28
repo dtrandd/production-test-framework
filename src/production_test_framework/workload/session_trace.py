@@ -6,7 +6,8 @@ Coding-agent traces replayed session by session. Every trace is kept as gzipped 
 the format inference-perf's ``tracelab_trace_replay`` reads: one row per model call, with its
 ``session_id``, ``round_index``, token counts and ``timing_events``.
 
-:func:`fetch_verified` downloads or copies a trace's published file and checks its SHA-256;
+:func:`fetch` downloads or copies a trace's published file, and :func:`fetch_verified` checks its
+SHA-256 too;
 :func:`is_installed` and :func:`mark_installed` keep a marker beside the rows so it is fetched
 once. :func:`write_sessions` writes the sessions whose every call fits a server's context.
 """
@@ -28,6 +29,7 @@ from production_test_framework.workload.harness import HarnessInstallError
 __all__ = [
     "SessionSummary",
     "TraceInstallError",
+    "fetch",
     "fetch_verified",
     "installed_marker",
     "is_installed",
@@ -44,19 +46,14 @@ class TraceInstallError(HarnessInstallError):
     """A trace could not be fetched, did not match its checksum, or could not be read."""
 
 
-def fetch_verified(
+def fetch(
     destination: Path,
     url: str,
-    sha256: str,
     source: Path | None = None,
     label: str = "trace",
     error: type[TraceInstallError] = TraceInstallError,
 ) -> None:
-    """
-    Copy *source*, or else download *url*, to *destination* and check its SHA-256 against
-    *sha256*. Raises *error*, naming *label*, and removes *destination* when either fails.
-    """
-    origin = source or url
+    """Copy *source*, or else download *url*, to *destination*. Raises *error*, naming *label*, when it cannot."""
     try:
         if source:
             shutil.copyfile(source, destination)
@@ -66,14 +63,29 @@ def fetch_verified(
                 with destination.open("wb") as sink:
                     for chunk in response.iter_content(CHUNK):
                         sink.write(chunk)
-        with destination.open("rb") as data:
-            digest = hashlib.file_digest(data, "sha256").hexdigest()
     except (OSError, requests.RequestException) as exc:
         destination.unlink(missing_ok=True)
-        raise error(f"could not fetch the {label} from {origin}: {exc}") from exc
+        raise error(f"could not fetch the {label} from {source or url}: {exc}") from exc
+
+
+def fetch_verified(
+    destination: Path,
+    url: str,
+    sha256: str,
+    source: Path | None = None,
+    label: str = "trace",
+    error: type[TraceInstallError] = TraceInstallError,
+) -> None:
+    """
+    :func:`fetch` to *destination* and check its SHA-256 against *sha256*. Raises *error*, naming
+    *label*, and removes *destination* when either fails.
+    """
+    fetch(destination, url, source, label, error)
+    with destination.open("rb") as data:
+        digest = hashlib.file_digest(data, "sha256").hexdigest()
     if digest != sha256:
         destination.unlink()
-        raise error(f"{label} from {origin} has SHA-256 {digest}, not the published {sha256}")
+        raise error(f"{label} from {source or url} has SHA-256 {digest}, not the published {sha256}")
 
 
 def partial_path(path: Path) -> Path:
