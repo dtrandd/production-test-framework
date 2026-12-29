@@ -88,7 +88,7 @@ Importable API under `production_test_framework`:
 | `loadgen` | `LocustMetricsUser`, `LocustTestConfig`, `run_locust_test` |
 | `utils` | `wait_for` (generic polling) |
 | `cluster_config` | `ClusterConfig`, `Machine`, `Hardware`, `Software`, `Switch`, `Subnet`, `load_cluster_config`, `parse_cluster_config`, `ClusterConfigError` — the cluster inventory file format |
-| `gpus` | `GpuDevice`, `parse_nvidia_smi_csv`, `parse_amd_smi_gpus`, `parse_rocm_smi_gpus`, `parse_lspci_gpus`, `merge_gpu_devices`, `parse_driver_versions`, `amd_smi_json`, `GpuLink`, `gpu_links`, `parse_nvidia_smi_topology`, `parse_amd_smi_topology` |
+| `gpus` | `GpuDevice`, `parse_nvidia_smi_csv`, `parse_amd_smi_gpus`, `parse_rocm_smi_gpus`, `parse_lspci_gpus`, `merge_gpu_devices`, `parse_driver_versions`, `amd_smi_json`, `GpuLink`, `gpu_links`, `parse_nvidia_smi_topology`, `parse_amd_smi_topology`, `driver_version`, `parse_nvidia_smi_driver`, `parse_amd_smi_driver` |
 | `production_test` | The `production-test` command (`cli.app`), `Runner` / `Stage` / `StatusEvent`, `RunSettings`, and the `discovery` stage |
 
 ### Checking environment variables
