@@ -22,18 +22,25 @@ __all__ = [
     "NVIDIA",
     "AmdSmiError",
     "GpuDevice",
+    "GpuLink",
     "GpuVendor",
     "amd_smi_json",
     "amd_smi_number",
+    "driver_version",
+    "gpu_links",
     "merge_gpu_devices",
     "normalize_pci_address",
     "parse_amd_smi_gpus",
+    "parse_amd_smi_driver",
     "parse_amd_smi_versions",
     "parse_amd_smi_json",
+    "parse_amd_smi_topology",
     "parse_driver_versions",
     "parse_kmd_version",
     "parse_lspci_gpus",
     "parse_nvidia_smi_csv",
+    "parse_nvidia_smi_driver",
+    "parse_nvidia_smi_topology",
     "parse_rocm_smi_gpus",
     "smi_number",
 ]
@@ -304,3 +311,126 @@ def merge_gpu_devices(baseline: Iterable[GpuDevice], *reported: Iterable[GpuDevi
         counters[device.vendor] = max(counters.get(device.vendor, 0), index + 1)
         result.append(replace(device, index=index))
     return result
+
+
+@dataclass(frozen=True)
+class GpuLink:
+    """
+    The path from one GPU to another on the same host, by the code its vendor's tool gives it:
+    ``NV<n>`` (NVLink), ``XGMI``, ``PIX``, ``PXB``, ``PHB``, ``NODE``, ``SYS`` or ``PCIE``.
+    *hops* is amd-smi's hop count; None from nvidia-smi.
+    """
+
+    gpu: int
+    peer: int
+    link: str
+    hops: int | None = None
+
+
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+_GPU_LABEL = re.compile(r"^GPU(\d+)$")
+
+
+def parse_nvidia_smi_topology(text: str) -> list[GpuLink]:
+    """The GPU-to-GPU cells of ``nvidia-smi topo -m``'s matrix; NIC columns and the legend are skipped."""
+    lines = [_ANSI.sub("", line) for line in text.splitlines()]
+    start = next((i for i, line in enumerate(lines) if re.match(r"^\s*GPU0\t", line)), None)
+    if start is None:
+        return []
+    header = lines[start].split("\t")
+    if header[0].strip():
+        header = ["", *header]
+    columns = {i: int(m.group(1)) for i, cell in enumerate(header) if (m := _GPU_LABEL.match(cell.strip()))}
+    links = []
+    for line in lines[start + 1 :]:
+        cells = line.split("\t")
+        row = _GPU_LABEL.match(cells[0].strip())
+        if row is None:
+            continue
+        for i, peer in columns.items():
+            code = cells[i].strip() if i < len(cells) else ""
+            if code and code != "X" and peer != int(row.group(1)):
+                links.append(GpuLink(int(row.group(1)), peer, code))
+    return links
+
+
+def _amd_peer(key: Any) -> int | None:
+    match = re.match(r"^gpu_?(\d+)$", str(key))
+    return int(match.group(1)) if match else None
+
+
+def parse_amd_smi_topology(entries: Iterable[dict[str, Any]]) -> list[GpuLink]:
+    """
+    The links in ``amd-smi topology --json``, as :func:`parse_amd_smi_json` returns it: a ``links``
+    list per GPU (amd-smi 6.2 and later) or ``link_type`` and ``hops`` keyed by ``gpu_<n>`` (earlier).
+    """
+    links = []
+    for entry in entries:
+        gpu = entry.get("gpu")
+        if not isinstance(gpu, int):
+            continue
+        if isinstance(entry.get("links"), list):
+            pairs = [
+                (link.get("gpu"), link.get("link_type"), link.get("num_hops"))
+                for link in entry["links"]
+                if isinstance(link, dict)
+            ]
+        else:
+            hops = _mapping(entry.get("hops"))
+            pairs = [(_amd_peer(key), code, hops.get(key)) for key, code in _mapping(entry.get("link_type")).items()]
+        for peer, code, hop in pairs:
+            code = str(code or "").strip().upper()
+            if isinstance(peer, int) and peer != gpu and code and code not in ("SELF", "N/A"):
+                links.append(GpuLink(gpu, peer, code, _int_or_none(hop)))
+    return links
+
+
+def gpu_links(host: Host | None, vendor: GpuVendor) -> list[GpuLink]:
+    """
+    The links between *vendor*'s GPUs on *host*, else this machine, from ``nvidia-smi topo -m`` or
+    ``amd-smi topology``; empty when the tool fails or prints none, since a run can go on without them.
+    """
+    if vendor == NVIDIA:
+        result = (host or Host()).run(["nvidia-smi", "topo", "-m"], timeout=30)
+        return parse_nvidia_smi_topology(result.stdout) if result.success else []
+    if vendor == AMD:
+        try:
+            return parse_amd_smi_topology(amd_smi_json(host, "topology"))
+        except AmdSmiError:
+            return []
+    return []
+
+
+def parse_nvidia_smi_driver(text: str) -> str | None:
+    """The driver version in ``nvidia-smi --query-gpu=driver_version --format=csv,noheader``."""
+    for line in text.splitlines():
+        value = line.strip()
+        if value and not value.strip("[]").upper().startswith("N/A"):
+            return value
+    return None
+
+
+def parse_amd_smi_driver(entries: Iterable[dict[str, Any]]) -> str | None:
+    """The amdgpu driver version in ``amd-smi static --driver --json``."""
+    for entry in entries:
+        driver = entry.get("driver")
+        version = driver.get("version") if isinstance(driver, dict) else driver
+        if isinstance(version, str) and version.strip() and version.strip().upper() != "N/A":
+            return version.strip()
+    return None
+
+
+def driver_version(host: Host | None, vendor: GpuVendor) -> str | None:
+    """
+    The version of *vendor*'s GPU driver on *host*, else this machine; None when the tool fails or
+    prints none, since a run can go on without it.
+    """
+    if vendor == NVIDIA:
+        result = (host or Host()).run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"], timeout=30)
+        return parse_nvidia_smi_driver(result.stdout) if result.success else None
+    if vendor == AMD:
+        try:
+            return parse_amd_smi_driver(amd_smi_json(host, "static", "--driver"))
+        except AmdSmiError:
+            return None
+    return None

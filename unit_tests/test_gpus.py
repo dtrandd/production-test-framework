@@ -10,11 +10,21 @@ import pytest
 
 from production_test_framework import gpus
 from production_test_framework.gpus import (
+    AMD,
+    NVIDIA,
     AmdSmiError,
     GpuDevice,
+    GpuLink,
+    GpuVendor,
     amd_smi_json,
     amd_smi_number,
+    driver_version,
+    gpu_links,
+    parse_amd_smi_driver,
     parse_amd_smi_json,
+    parse_amd_smi_topology,
+    parse_nvidia_smi_driver,
+    parse_nvidia_smi_topology,
     smi_number,
 )
 from production_test_framework.ssh import CommandResult
@@ -204,3 +214,99 @@ class TestMergeGpuDevices:
     def test_without_bus_ids(self):
         merged = gpus.merge_gpu_devices([], [GpuDevice("nvidia", "x", vram_mib=1)])
         assert merged == [GpuDevice("nvidia", "x", None, 1, 0)]
+
+
+NVIDIA_PCIE_TOPOLOGY = (
+    "\t\x1b[4mGPU0\tGPU1\tNIC0\tCPU Affinity\tNUMA Affinity\tGPU NUMA ID\x1b[0m\n"
+    "GPU0\t X \tPIX\tPXB\t0-15,32-47\t0\t\tN/A\n"
+    "GPU1\tPIX\t X \tPXB\t0-15,32-47\t0\t\tN/A\n"
+    "NIC0\tPXB\tPXB\t X \t\t\t\t\n"
+    "\nLegend:\n\n  X    = Self\n  PIX  = Connection traversing at most a single PCIe bridge\n"
+)
+NVIDIA_NVLINK_TOPOLOGY = (
+    "\tGPU0\tGPU1\tGPU2\tCPU Affinity\n"
+    "GPU0\t X \tNV18\tSYS\t0-55\n"
+    "GPU1\tNV18\t X \tSYS\t0-55\n"
+    "GPU2\tSYS\tSYS\t X \t56-111\n"
+)
+
+
+class TestGpuTopology:
+    def test_nvidia_pcie_matrix_skips_nics_and_the_legend(self):
+        assert parse_nvidia_smi_topology(NVIDIA_PCIE_TOPOLOGY) == [GpuLink(0, 1, "PIX"), GpuLink(1, 0, "PIX")]
+
+    def test_nvidia_nvlink_and_sockets(self):
+        links = parse_nvidia_smi_topology(NVIDIA_NVLINK_TOPOLOGY)
+        assert GpuLink(0, 1, "NV18") in links and GpuLink(2, 0, "SYS") in links and len(links) == 6
+
+    def test_nvidia_matrix_with_its_leading_tab_stripped(self):
+        assert parse_nvidia_smi_topology(NVIDIA_PCIE_TOPOLOGY.lstrip()) == [GpuLink(0, 1, "PIX"), GpuLink(1, 0, "PIX")]
+
+    @pytest.mark.parametrize("text", ["", "No devices were found", "Failed to initialize NVML"])
+    def test_nvidia_without_a_matrix(self, text):
+        assert parse_nvidia_smi_topology(text) == []
+
+    def test_amd_links_lists(self):
+        entries = [
+            {
+                "gpu": 0,
+                "links": [
+                    {"gpu": 0, "link_type": "SELF", "num_hops": 0},
+                    {"gpu": 1, "link_type": "XGMI", "num_hops": 1},
+                ],
+            },
+            {"gpu": 1, "links": [{"gpu": 0, "link_type": "PCIE", "num_hops": 2}]},
+        ]
+        assert parse_amd_smi_topology(entries) == [GpuLink(0, 1, "XGMI", 1), GpuLink(1, 0, "PCIE", 2)]
+
+    def test_amd_keyed_by_gpu(self):
+        entries = [
+            {
+                "gpu": 0,
+                "link_type": {"gpu_0": "SELF", "gpu_1": "XGMI", "gpu_2": "N/A"},
+                "hops": {"gpu_0": 0, "gpu_1": 1},
+            }
+        ]
+        assert parse_amd_smi_topology(entries) == [GpuLink(0, 1, "XGMI", 1)]
+
+    def test_amd_unreadable(self):
+        assert parse_amd_smi_topology([{"gpu": 0, "link_type": "N/A"}, {"gpu": "N/A"}]) == []
+
+    def test_probe_runs_the_vendor_tool(self):
+        with _local(CommandResult(0, NVIDIA_PCIE_TOPOLOGY, "")) as run:
+            assert len(gpu_links(None, NVIDIA)) == 2
+        assert run.call_args.args[0] == ["nvidia-smi", "topo", "-m"]
+        amd = '{"gpu_data": [{"gpu": 0, "links": [{"gpu": 1, "link_type": "XGMI", "num_hops": 1}]}]}'
+        with _local(CommandResult(0, amd, "")) as run:
+            assert gpu_links(None, AMD) == [GpuLink(0, 1, "XGMI", 1)]
+        assert run.call_args.args[0] == ["amd-smi", "topology", "--json"]
+
+    def test_probe_gives_nothing_when_the_tool_fails(self):
+        with _local(CommandResult(1, "", "not found")):
+            assert gpu_links(None, NVIDIA) == [] and gpu_links(None, AMD) == []
+        assert gpu_links(None, GpuVendor("Other", "other-smi")) == []
+
+
+class TestDriverVersion:
+    def test_nvidia(self):
+        assert parse_nvidia_smi_driver("620.70.06\n620.70.06\n") == "620.70.06"
+        assert parse_nvidia_smi_driver("[N/A]\n") is None and parse_nvidia_smi_driver("") is None
+
+    def test_amd(self):
+        assert parse_amd_smi_driver([{"gpu": 0, "driver": {"name": "amdgpu", "version": "6.12.12"}}]) == "6.12.12"
+        assert parse_amd_smi_driver([{"gpu": 0, "driver": "6.8.5"}]) == "6.8.5"
+        assert parse_amd_smi_driver([{"gpu": 0, "driver": {"name": "amdgpu", "version": "N/A"}}, {"gpu": 1}]) is None
+
+    def test_probe_runs_the_vendor_tool(self):
+        with _local(CommandResult(0, "620.70.06\n", "")) as run:
+            assert driver_version(None, NVIDIA) == "620.70.06"
+        assert run.call_args.args[0] == ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"]
+        amd = '{"gpu_data": [{"gpu": 0, "driver": {"name": "amdgpu", "version": "6.12.12"}}]}'
+        with _local(CommandResult(0, amd, "")) as run:
+            assert driver_version(None, AMD) == "6.12.12"
+        assert run.call_args.args[0] == ["amd-smi", "static", "--driver", "--json"]
+
+    def test_probe_gives_nothing_when_the_tool_fails(self):
+        with _local(CommandResult(1, "", "not found")):
+            assert driver_version(None, NVIDIA) is None and driver_version(None, AMD) is None
+        assert driver_version(None, GpuVendor("Other", "other-smi")) is None
