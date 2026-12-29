@@ -26,10 +26,12 @@ __all__ = [
     "GpuVendor",
     "amd_smi_json",
     "amd_smi_number",
+    "driver_version",
     "gpu_links",
     "merge_gpu_devices",
     "normalize_pci_address",
     "parse_amd_smi_gpus",
+    "parse_amd_smi_driver",
     "parse_amd_smi_versions",
     "parse_amd_smi_json",
     "parse_amd_smi_topology",
@@ -37,6 +39,7 @@ __all__ = [
     "parse_kmd_version",
     "parse_lspci_gpus",
     "parse_nvidia_smi_csv",
+    "parse_nvidia_smi_driver",
     "parse_nvidia_smi_topology",
     "parse_rocm_smi_gpus",
     "smi_number",
@@ -396,3 +399,38 @@ def gpu_links(host: Host | None, vendor: GpuVendor) -> list[GpuLink]:
         except AmdSmiError:
             return []
     return []
+
+
+def parse_nvidia_smi_driver(text: str) -> str | None:
+    """The driver version in ``nvidia-smi --query-gpu=driver_version --format=csv,noheader``."""
+    for line in text.splitlines():
+        value = line.strip()
+        if value and not value.strip("[]").upper().startswith("N/A"):
+            return value
+    return None
+
+
+def parse_amd_smi_driver(entries: Iterable[dict[str, Any]]) -> str | None:
+    """The amdgpu driver version in ``amd-smi static --driver --json``."""
+    for entry in entries:
+        driver = entry.get("driver")
+        version = driver.get("version") if isinstance(driver, dict) else driver
+        if isinstance(version, str) and version.strip() and version.strip().upper() != "N/A":
+            return version.strip()
+    return None
+
+
+def driver_version(host: Host | None, vendor: GpuVendor) -> str | None:
+    """
+    The version of *vendor*'s GPU driver on *host*, else this machine; None when the tool fails or
+    prints none, since a run can go on without it.
+    """
+    if vendor == NVIDIA:
+        result = (host or Host()).run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"], timeout=30)
+        return parse_nvidia_smi_driver(result.stdout) if result.success else None
+    if vendor == AMD:
+        try:
+            return parse_amd_smi_driver(amd_smi_json(host, "static", "--driver"))
+        except AmdSmiError:
+            return None
+    return None

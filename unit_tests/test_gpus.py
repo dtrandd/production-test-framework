@@ -18,9 +18,12 @@ from production_test_framework.gpus import (
     GpuVendor,
     amd_smi_json,
     amd_smi_number,
+    driver_version,
     gpu_links,
+    parse_amd_smi_driver,
     parse_amd_smi_json,
     parse_amd_smi_topology,
+    parse_nvidia_smi_driver,
     parse_nvidia_smi_topology,
     smi_number,
 )
@@ -282,3 +285,28 @@ class TestGpuTopology:
         with _local(CommandResult(1, "", "not found")):
             assert gpu_links(None, NVIDIA) == [] and gpu_links(None, AMD) == []
         assert gpu_links(None, GpuVendor("Other", "other-smi")) == []
+
+
+class TestDriverVersion:
+    def test_nvidia(self):
+        assert parse_nvidia_smi_driver("620.70.06\n620.70.06\n") == "620.70.06"
+        assert parse_nvidia_smi_driver("[N/A]\n") is None and parse_nvidia_smi_driver("") is None
+
+    def test_amd(self):
+        assert parse_amd_smi_driver([{"gpu": 0, "driver": {"name": "amdgpu", "version": "6.12.12"}}]) == "6.12.12"
+        assert parse_amd_smi_driver([{"gpu": 0, "driver": "6.8.5"}]) == "6.8.5"
+        assert parse_amd_smi_driver([{"gpu": 0, "driver": {"name": "amdgpu", "version": "N/A"}}, {"gpu": 1}]) is None
+
+    def test_probe_runs_the_vendor_tool(self):
+        with _local(CommandResult(0, "620.70.06\n", "")) as run:
+            assert driver_version(None, NVIDIA) == "620.70.06"
+        assert run.call_args.args[0] == ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"]
+        amd = '{"gpu_data": [{"gpu": 0, "driver": {"name": "amdgpu", "version": "6.12.12"}}]}'
+        with _local(CommandResult(0, amd, "")) as run:
+            assert driver_version(None, AMD) == "6.12.12"
+        assert run.call_args.args[0] == ["amd-smi", "static", "--driver", "--json"]
+
+    def test_probe_gives_nothing_when_the_tool_fails(self):
+        with _local(CommandResult(1, "", "not found")):
+            assert driver_version(None, NVIDIA) is None and driver_version(None, AMD) is None
+        assert driver_version(None, GpuVendor("Other", "other-smi")) is None
