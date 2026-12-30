@@ -1,0 +1,62 @@
+Modifies two files of vLLM 0.35.0 (Apache-2.0, Copyright contributors to the vLLM project) so
+that decode's NIXL push heartbeats name each request as prefill knows it. Without it prefill's
+kv_lease_duration (30 s) expires while a request waits on decode, and the request never gets its
+KV cache. As the 0.34.0 patch, and also renames the request in 0.35's leases and in the requests
+whose lease decode renews at once. See push_heartbeat.py.
+
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/push_scheduler.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/nixl/push_scheduler.py
+@@ -100,6 +100,28 @@
+             )
+         )
+ 
++    def on_new_request(self, request: Request) -> None:
++        super().on_new_request(request)
++        # D's heartbeats extend P's lease on the request's KV. P keeps it under
++        # its own request id, the one D registers its blocks with (PUSH_REG: both
++        # legs carry one X-Request-Id), not the ``remote_request_id`` the proxy
++        # gives D. Name the request in the heartbeats as in the registration.
++        key = self._heartbeat_req_engine.get(request.request_id)
++        if key is not None and key[1] != request.request_id:
++            engine_id, remote_id = key
++            info = self._heartbeat_by_engine[engine_id]
++            info.req_ids.discard(remote_id)
++            info.req_ids.add(request.request_id)
++            if (lease := info.leases.pop(remote_id, None)) is not None:
++                info.leases[request.request_id] = lease
++            if (engine_id, remote_id) in self._new_heartbeat_reqs:
++                self._new_heartbeat_reqs.discard((engine_id, remote_id))
++                self._new_heartbeat_reqs.add((engine_id, request.request_id))
++            self._heartbeat_req_engine[request.request_id] = (
++                engine_id,
++                request.request_id,
++            )
++
+     def get_num_new_matched_tokens(
+         self, request: Request, num_computed_tokens: int
+     ) -> tuple[int, bool]:
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/push_worker.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/nixl/push_worker.py
+@@ -480,6 +480,22 @@
+                 return fin_id, self._push_finished_blocks.pop(fin_id)
+         return None
+ 
++    def _handle_heartbeat(self, payload: str) -> None:
++        """Extend the leases of the requests a heartbeat names.
++
++        D names a request by its own id, as in its registration: matched as a
++        registration is, by exact key, else after stripping the random suffix
++        from both sides.
++        """
++        ids = payload.split(",")
++        if any(req_id not in self._reqs_to_send for req_id in ids):
++            by_base = {get_base_request_id(r): r for r in self._reqs_to_send}
++            ids = [
++                r if r in self._reqs_to_send else by_base.get(get_base_request_id(r), r)
++                for r in ids
++            ]
++        super()._handle_heartbeat(",".join(ids))
++
+     # --- WRITE transfer logic (writer thread) ------------------------- #
+ 
+     def _reap_expired_send_leases(self, done_sending: set[str]) -> None:

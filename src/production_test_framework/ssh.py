@@ -138,6 +138,7 @@ class SSHExecutor:
         *,
         username: str | None = None,
         password: str | None = None,
+        check_known_hosts: bool = False,
     ):
         """
         Args:
@@ -146,10 +147,13 @@ class SSHExecutor:
             password: SSH password. When given, key and agent auth are disabled
                 so only the password is used - appliances such as lab switches
                 accept nothing else. Omit it to keep the default key/agent auth.
+            check_known_hosts: Refuse a host whose key differs from the one in the user's
+                known_hosts. Unknown hosts are still accepted.
         """
         self.config = config
         self.username = username or config.remote_user
         self.password = password
+        self.check_known_hosts = check_known_hosts
         self._client: paramiko.SSHClient | None = None
         self._current_host: str | None = None
 
@@ -182,6 +186,8 @@ class SSHExecutor:
 
         # Create new connection
         client = paramiko.SSHClient()
+        if self.check_known_hosts:
+            client.load_system_host_keys()
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
 
         try:
@@ -197,6 +203,7 @@ class SSHExecutor:
             self._current_host = host
             return client
         except Exception as e:
+            client.close()
             raise ConnectionError(f"Failed to connect to {host}: {e}") from e
 
     def get_transport(self, host: str | None = None) -> paramiko.Transport | None:

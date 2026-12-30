@@ -1,0 +1,282 @@
+fix(pd): learn a NIXL prefill's transfer mode before sending it a burst
+
+Against vllm-project/router v0.1.17 (3451e66). Apply with: git apply <this file>
+Tests: cargo test --release --features cpu,ready vllm_pd_router  (50 passed)
+
+diff --git a/src/routers/http/vllm_pd_router.rs b/src/routers/http/vllm_pd_router.rs
+index 3acff13..004149a 100644
+--- a/src/routers/http/vllm_pd_router.rs
++++ b/src/routers/http/vllm_pd_router.rs
+@@ -102,8 +102,12 @@ pub struct VllmPDRouter {
+     kv_connector: KvConnector,
+     /// Mooncake bootstrap info: prefill base_url -> MooncakePrefillInfo
+     mooncake_prefill_info: Arc<Mutex<HashMap<String, MooncakePrefillInfo>>>,
+-    /// NIXL push identity per prefill base_url and dp_rank; never held across an await.
++    /// NIXL transfer mode learned per prefill base_url and dp_rank: the push identity in push
++    /// mode, `{"transfer_mode": "pull"}` otherwise; never held across an await.
+     nixl_prefill_info: RwLock<HashMap<String, HashMap<usize, Value>>>,
++    /// One turn per NIXL prefill base_url and dp_rank whose transfer mode is not yet known:
++    /// the holder takes the sequential path, and the rest wait until its prefill answers.
++    nixl_learning: std::sync::Mutex<HashMap<String, HashMap<usize, Arc<Mutex<()>>>>>,
+     /// Tokenizer and tonic clients for `grpc://` prefill and decode pools.
+     grpc_frontend: crate::backend::EngineFrontend,
+ }
+@@ -718,6 +722,24 @@ impl VllmPDRouter {
+         }
+     }
+
++    fn has_nixl_info(&self, prefill_url: &str, dp_rank: Option<usize>) -> bool {
++        let info = self.nixl_prefill_info.read().unwrap();
++        info.get(prefill_url).is_some_and(|per_rank| match dp_rank {
++            Some(rank) => per_rank.contains_key(&rank),
++            None => !per_rank.is_empty(),
++        })
++    }
++
++    /// After a learning turn's prefill answered without a push identity: that prefill does
++    /// not push, so later requests to it skip the turn.
++    fn remember_nixl_pull_if_unknown(&self, prefill_url: &str, dp_rank: Option<usize>) {
++        let mut info = self.nixl_prefill_info.write().unwrap();
++        info.entry(prefill_url.to_string())
++            .or_default()
++            .entry(dp_rank.unwrap_or(0))
++            .or_insert_with(|| json!({ "transfer_mode": "pull" }));
++    }
++
+     fn store_nixl_info(&self, prefill_url: &str, dp_rank: Option<usize>, identity: Value) {
+         let mut info = self.nixl_prefill_info.write().unwrap();
+         info.entry(prefill_url.to_string())
+@@ -725,21 +747,64 @@ impl VllmPDRouter {
+             .insert(dp_rank.unwrap_or(0), identity);
+     }
+
++    /// NIXL P/D learns a prefill's transfer mode, and in push mode its identity, only from a
++    /// finished prefill. Until then, one request per prefill takes the sequential path and
++    /// the others wait for its answer, so sequential and concurrent requests never mix. In
++    /// push mode, mixing them can deadlock: P holds finished sequential requests that D has
++    /// no room for, while D holds blocks for concurrent requests that P cannot start.
++    /// Returns the turn to hold until the prefill answers, or None once the mode is known.
++    async fn nixl_learning_turn(
++        &self,
++        prefill_worker: &dyn Worker,
++    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
++        if !matches!(self.kv_connector, KvConnector::Nixl) {
++            return None;
++        }
++        let base_url = prefill_worker.base_url();
++        let dp_rank = prefill_worker.dp_rank();
++        if self.has_nixl_info(base_url, dp_rank) {
++            return None;
++        }
++        let turn = self
++            .nixl_learning
++            .lock()
++            .unwrap()
++            .entry(base_url.to_string())
++            .or_default()
++            .entry(dp_rank.unwrap_or(0))
++            .or_default()
++            .clone();
++        let guard = turn.lock_owned().await;
++        (!self.has_nixl_info(base_url, dp_rank)).then_some(guard)
++    }
++
+     /// A bare URL evicts every rank; a `@rank` URL evicts only that rank.
+     fn evict_nixl_info(&self, worker_url: &str) {
+         let (base_url, dp_rank) = dp_utils::parse_worker_url(worker_url);
+-        let mut info = self.nixl_prefill_info.write().unwrap();
++        Self::evict_rank(&mut self.nixl_learning.lock().unwrap(), &base_url, dp_rank);
++        Self::evict_rank(
++            &mut self.nixl_prefill_info.write().unwrap(),
++            &base_url,
++            dp_rank,
++        );
++    }
++
++    fn evict_rank<V>(
++        map: &mut HashMap<String, HashMap<usize, V>>,
++        base_url: &str,
++        dp_rank: Option<usize>,
++    ) {
+         match dp_rank {
+             Some(rank) => {
+-                if let Some(per_rank) = info.get_mut(&base_url) {
++                if let Some(per_rank) = map.get_mut(base_url) {
+                     per_rank.remove(&rank);
+                     if per_rank.is_empty() {
+-                        info.remove(&base_url);
++                        map.remove(base_url);
+                     }
+                 }
+             }
+             None => {
+-                info.remove(&base_url);
++                map.remove(base_url);
+             }
+         }
+     }
+@@ -1663,6 +1728,7 @@ impl VllmPDRouter {
+             (original_request, None)
+         };
+
++        let learning_turn = self.nixl_learning_turn(prefill_worker.as_ref()).await;
+         if let Some((prefill_request, decode_request, request_id)) = self
+             .try_build_concurrent_requests(&original_request, &prefill_worker, &decode_worker, path)
+             .await
+@@ -1887,6 +1953,11 @@ impl VllmPDRouter {
+                 prefill_base_url
+             );
+         }
++        // P answered, so the turn ends here, before the decode request: a push identity was
++        // cached above, or P does not push.
++        if let Some(_turn) = learning_turn {
++            self.remember_nixl_pull_if_unknown(&prefill_base_url, prefill_dp_rank);
++        }
+
+         // Use endpoint_url() to get the base URL without @rank suffix,
+         // avoiding IPv6+DP URL corruption (same fix as Router and PdRouterBase)
+@@ -2502,6 +2573,7 @@ impl VllmPDRouter {
+                 kv_connector,
+                 mooncake_prefill_info: Arc::new(Mutex::new(HashMap::new())),
+                 nixl_prefill_info: RwLock::new(HashMap::new()),
++                nixl_learning: std::sync::Mutex::new(HashMap::new()),
+                 grpc_frontend: crate::backend::EngineFrontend::new(),
+             })
+         } else {
+@@ -2622,6 +2694,7 @@ impl VllmPDRouter {
+                 kv_connector,
+                 mooncake_prefill_info,
+                 nixl_prefill_info: RwLock::new(HashMap::new()),
++                nixl_learning: std::sync::Mutex::new(HashMap::new()),
+                 grpc_frontend,
+             })
+         }
+@@ -3434,6 +3507,128 @@ mod tests {
+     }
+     use serde_json::json;
+
++    #[tokio::test]
++    async fn nixl_first_requests_wait_for_prefill_mode_instead_of_mixing_paths() {
++        use crate::config::{PolicyConfig, RouterConfig};
++        use axum::{extract::State, routing::post, Json};
++        use std::sync::atomic::{AtomicUsize, Ordering};
++
++        /// P's answer: "push" and "pull" carry kv_transfer_params, "none" carries none.
++        #[derive(Clone)]
++        struct Prefill {
++            mode: &'static str,
++            in_flight: Arc<AtomicUsize>,
++            most_in_flight: Arc<AtomicUsize>,
++        }
++        async fn prefill(State(state): State<Prefill>) -> Json<Value> {
++            let now = state.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
++            state.most_in_flight.fetch_max(now, Ordering::SeqCst);
++            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
++            state.in_flight.fetch_sub(1, Ordering::SeqCst);
++            let mut answer = json!({"usage": {"prompt_tokens": 5, "completion_tokens": 1}});
++            if state.mode != "none" {
++                answer["kv_transfer_params"] = json!({"remote_engine_id": "P", "remote_host": "127.0.0.1", "remote_port": 9100});
++            }
++            if state.mode == "push" {
++                answer["kv_transfer_params"]["transfer_mode"] = json!("push");
++            }
++            Json(answer)
++        }
++        async fn decode() -> Json<Value> {
++            Json(
++                json!({"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}}),
++            )
++        }
++
++        for mode in ["push", "pull", "none"] {
++            let state = Prefill {
++                mode,
++                in_flight: Arc::new(AtomicUsize::new(0)),
++                most_in_flight: Arc::new(AtomicUsize::new(0)),
++            };
++            let app = axum::Router::new()
++                .route("/p/v1/completions", post(prefill))
++                .with_state(state.clone())
++                .route("/d/v1/completions", post(decode));
++            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++            let address = listener.local_addr().unwrap();
++            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
++            let client = reqwest::Client::builder()
++                .no_proxy()
++                .timeout(std::time::Duration::from_secs(5))
++                .build()
++                .unwrap();
++            let context = Arc::new(
++                crate::server::AppContext::new(
++                    RouterConfig {
++                        policy: PolicyConfig::Random,
++                        kv_connector: KvConnector::Nixl,
++                        disable_retries: true,
++                        disable_circuit_breaker: true,
++                        ..RouterConfig::default()
++                    },
++                    client,
++                    64,
++                    None,
++                    vec![],
++                )
++                .unwrap(),
++            );
++            let mut router = VllmPDRouter::new(vec![], vec![], None, &context)
++                .await
++                .unwrap();
++            router.use_discovery = true;
++            router.service_registry.register_service(
++                format!("{address}/p"),
++                "P".into(),
++                ServiceType::Prefill,
++            );
++            router.service_registry.register_service(
++                format!("{address}/d"),
++                "D".into(),
++                ServiceType::Decode,
++            );
++
++            let burst = |count: usize| {
++                futures_util::future::join_all((0..count).map(|_| {
++                    router.route_transparent(
++                        None,
++                        "/v1/completions",
++                        &Method::POST,
++                        json!({"model": "test", "prompt": "hello"}),
++                    )
++                }))
++            };
++            // Cold P: the first request learns P's mode alone, then the other seven go together.
++            let first = burst(1);
++            let rest = async {
++                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
++                burst(7).await
++            };
++            let (first, rest) = tokio::join!(first, rest);
++            for response in first.into_iter().chain(rest) {
++                assert_eq!(response.status(), StatusCode::OK, "{mode}");
++            }
++            assert_eq!(
++                state.most_in_flight.load(Ordering::SeqCst),
++                7,
++                "{mode}: only the learner reaches cold P; the rest go together once it answered"
++            );
++
++            // Warm P: nothing waits any more.
++            state.most_in_flight.store(0, Ordering::SeqCst);
++            for response in burst(8).await {
++                assert_eq!(response.status(), StatusCode::OK, "{mode}");
++            }
++            assert_eq!(
++                state.most_in_flight.load(Ordering::SeqCst),
++                8,
++                "{mode}: a known mode skips the turn"
++            );
++            server.abort();
++        }
++    }
++
+     #[tokio::test]
+     async fn discovery_usage_reconciliation_covers_sequential_and_nixl_push() {
+         use crate::config::{PolicyConfig, RouterConfig};

@@ -48,10 +48,30 @@ ENDPOINTS_INTERVAL_S = 2.0
 
 STARTUP_RESTART_GRACE_S = 5 * 60
 MAX_POD_RESTARTS = 10
+PATCH_TYPES = ("merge", "json", "strategic")
+ARGO_APPLICATIONS = "applications.argoproj.io"
 # How recently a restart must have happened to mean anything is wrong *now*. Without this a
 # single node reboot restarts every pod in a namespace at once and fails the restart checks
 # for as long as those pods live, which on a long-lived cluster is indefinitely.
 RECENT_RESTART_WINDOW_S = 24 * 60 * 60
+
+CRASH_LOOP_REASON = "CrashLoopBackOff"
+OOM_KILLED_REASON = "OOMKilled"
+# Last-exit reasons that are not a fault of the container: a clean exit, and a container
+# lost with its node (a reboot or a kubelet restart).
+NOT_FAILED_EXIT_REASONS = ("Completed", "Unknown")
+# Waiting reasons for a container that Kubernetes cannot create, start or pull the image for.
+START_FAILURE_REASONS = (
+    "CreateContainerConfigError",
+    "CreateContainerError",
+    "RunContainerError",
+    "ErrImagePull",
+    "ImagePullBackOff",
+    "InvalidImageName",
+    "ErrImageNeverPull",
+)
+# A new pod can briefly fail to pull its image or find a Secret that is still being created.
+START_FAILURE_GRACE_S = 10 * 60
 
 # Node conditions that stop a pod being scheduled or get it evicted, when True.
 NODE_PRESSURE_CONDITIONS = ("MemoryPressure", "DiskPressure", "PIDPressure", "NetworkUnavailable")
@@ -115,6 +135,134 @@ class Pod:
         return ready == total and int(ready) > 0
 
 
+@dataclass(frozen=True)
+class ArgoSource:
+    """One source of an Argo CD Application."""
+
+    repo_url: str
+    target_revision: str
+    chart: str | None = None
+    path: str | None = None
+
+
+@dataclass(frozen=True)
+class ArgoApplication:
+    """An Argo CD Application: its sources, its sync and health status, and its last operation."""
+
+    name: str
+    sync_status: str
+    health_status: str
+    sources: tuple[ArgoSource, ...]
+    operation_in_progress: bool = False
+    # Phase of the last operation (Running, Succeeded, Failed, Error, Terminating); None before the first.
+    operation_phase: str | None = None
+    # The revision the last sync asked for.
+    operation_revision: str | None = None
+
+    @property
+    def is_synced(self) -> bool:
+        return self.sync_status == "Synced"
+
+    @property
+    def is_healthy(self) -> bool:
+        return self.health_status == "Healthy"
+
+
+def _argo_source(source: dict) -> ArgoSource:
+    return ArgoSource(
+        repo_url=source.get("repoURL", ""),
+        target_revision=source.get("targetRevision", ""),
+        chart=source.get("chart"),
+        path=source.get("path"),
+    )
+
+
+def _argo_application(item: dict) -> ArgoApplication:
+    """Parse an Application object; a single-source app has spec.source, a multi-source app spec.sources."""
+    spec = item.get("spec") or {}
+    raw_sources = spec.get("sources") or ([spec["source"]] if spec.get("source") else [])
+    status = item.get("status") or {}
+    operation_state = status.get("operationState") or {}
+    return ArgoApplication(
+        name=(item.get("metadata") or {}).get("name", ""),
+        sync_status=(status.get("sync") or {}).get("status", "Unknown"),
+        health_status=(status.get("health") or {}).get("status", "Unknown"),
+        sources=tuple(_argo_source(source) for source in raw_sources),
+        operation_in_progress=_argo_operation_in_progress(item),
+        operation_phase=operation_state.get("phase"),
+        operation_revision=((operation_state.get("operation") or {}).get("sync") or {}).get("revision"),
+    )
+
+
+def _argo_operation_in_progress(item: dict) -> bool:
+    """Whether an Application has an operation set, or its last operation has not ended."""
+    phase = ((item.get("status") or {}).get("operationState") or {}).get("phase")
+    return bool(item.get("operation")) or phase in ("Running", "Terminating")
+
+
+@dataclass(frozen=True)
+class ContainerFailure:
+    """A container that died, is crash looping, or cannot be started."""
+
+    namespace: str
+    pod: str
+    container: str
+    # CrashLoopBackOff, one of START_FAILURE_REASONS, OOMKilled, or the reason of any other
+    # failed exit (usually Error).
+    reason: str
+    restarts: int
+    exit_code: int | None = None
+    finished_ago_s: float | None = None
+    # What Kubernetes says about a start failure, such as the Secret that is missing.
+    message: str | None = None
+
+    @property
+    def oom_killed(self) -> bool:
+        return self.reason == OOM_KILLED_REASON
+
+    @property
+    def crash_looping(self) -> bool:
+        """Waiting to restart after crashing again (CrashLoopBackOff)."""
+        return self.reason == CRASH_LOOP_REASON
+
+    @property
+    def cannot_start(self) -> bool:
+        """Waiting because Kubernetes cannot create or start it, or pull its image."""
+        return self.reason in START_FAILURE_REASONS
+
+    def __str__(self) -> str:
+        detail = [f"{self.restarts} restart{'' if self.restarts == 1 else 's'}"]
+        if self.exit_code is not None:
+            detail.insert(0, f"exit {self.exit_code}")
+        if self.finished_ago_s is not None:
+            detail.insert(0, f"{_describe_age(self.finished_ago_s)} ago")
+        text = f"{self.namespace}/{self.pod} [{self.container}]: {self.reason}, {', '.join(detail)}"
+        return f"{text}: {self.message}" if self.message else text
+
+
+def _container_failure(
+    namespace: str, pod: str, status: dict, window_s: float, pod_age_s: float | None, now: datetime
+) -> ContainerFailure | None:
+    """The failure in one container status, or None when it has not failed within window_s."""
+    name, restarts = status["name"], status.get("restartCount", 0)
+    state = status.get("state") or {}
+    waiting = state.get("waiting") or {}
+    # A container that does not restart (restartPolicy Never) keeps its failed exit as its state.
+    last = state.get("terminated") or (status.get("lastState") or {}).get("terminated") or {}
+    finished_at = last.get("finishedAt")
+    ago_s = (now - datetime.fromisoformat(finished_at)).total_seconds() if finished_at else None
+    exit_code = last.get("exitCode")
+    if waiting.get("reason") == CRASH_LOOP_REASON:
+        return ContainerFailure(namespace, pod, name, CRASH_LOOP_REASON, restarts, exit_code, ago_s)
+    if waiting.get("reason") in START_FAILURE_REASONS:
+        if pod_age_s is not None and pod_age_s < START_FAILURE_GRACE_S:
+            return None
+        return ContainerFailure(namespace, pod, name, waiting["reason"], restarts, message=waiting.get("message"))
+    if ago_s is None or ago_s > window_s or exit_code == 0 or last.get("reason") in NOT_FAILED_EXIT_REASONS:
+        return None
+    return ContainerFailure(namespace, pod, name, last.get("reason") or "Error", restarts, exit_code, ago_s)
+
+
 def _pod_field(pod: dict, path: str) -> str | None:
     """Value of a downward API fieldPath on a pod object, or None when the pod does not have it."""
     if match := re.fullmatch(r"metadata\.(labels|annotations)\['(.+)'\]", path):
@@ -162,9 +310,13 @@ class KubernetesClient:
     Otherwise executes kubectl on the remote host via SSH.
     """
 
-    def __init__(self, config: LGTMConfig, ssh: SSHExecutor | None = None):
+    def __init__(self, config: LGTMConfig, ssh: SSHExecutor | None = None, *, kubeconfig: str | Path | None = None):
+        """kubeconfig, when given, is the one local kubectl uses, e.g. a second identity's; localhost only."""
+        if kubeconfig and not is_localhost(config.host):
+            raise ValueError(f"kubeconfig is only supported for localhost, not {config.host}")
         self.config = config
         self.ssh = ssh or SSHExecutor(config)
+        self.kubeconfig = kubeconfig
 
     @classmethod
     def environment_variables(cls) -> list[EnvironmentVariable]:
@@ -197,7 +349,8 @@ class KubernetesClient:
     def _run_kubectl(self, args: str, timeout: int = 60, stdin_data: str | None = None) -> CommandResult:
         """Execute kubectl on localhost or on the remote host via SSH."""
         if is_localhost(self.config.host):
-            return self._run_kubectl_local(args, timeout=timeout, stdin_data=stdin_data)
+            kubeconfig = str(self.kubeconfig) if self.kubeconfig else None
+            return self._run_kubectl_local(args, timeout=timeout, kubeconfig=kubeconfig, stdin_data=stdin_data)
         return self.ssh.run_kubectl(args, timeout=timeout, stdin_data=stdin_data)
 
     def _get_json(self, args: str, timeout: int = 60) -> tuple[dict | None, CommandResult]:
@@ -515,6 +668,39 @@ class KubernetesClient:
                     unstable.append(f"{name}/{status['name']} restarted {restarts}x: {'; '.join(faults)}")
 
         return unstable, result
+
+    def container_failures(
+        self, namespace: str | None = None, *, window_s: float = RECENT_RESTART_WINDOW_S
+    ) -> tuple[list[ContainerFailure], CommandResult]:
+        """
+        Every container that failed within window_s, or that is in CrashLoopBackOff or cannot
+        be started now, in one namespace or (with none given) the whole cluster.
+
+        Only a container's own exits are read. Kubernetes restarts a container in place only
+        when it dies; deleting a pod, a rollout restart, an upgrade or a reschedule creates a
+        new pod with no previous state, so restarting a workload by hand never shows up here.
+        A clean exit and a container lost with its node are not failures. Kubernetes keeps
+        only each container's last exit, so an earlier failure is lost once the container
+        exits again. A start failure counts once its pod is START_FAILURE_GRACE_S old.
+        Init containers are included, so a pod stuck initializing shows up as the init
+        container that fails.
+        """
+        scope = f"-n {shlex.quote(namespace)}" if namespace else "-A"
+        pods, result = self._get_json(f"get pods {scope} -o json")
+        if pods is None:
+            return [], result
+
+        now = datetime.now(UTC)
+        failures = []
+        for pod in pods.get("items", []):
+            meta, status = pod["metadata"], pod.get("status") or {}
+            created = meta.get("creationTimestamp")
+            age_s = (now - datetime.fromisoformat(created)).total_seconds() if created else None
+            for container in [*status.get("initContainerStatuses", []), *status.get("containerStatuses", [])]:
+                failure = _container_failure(meta["namespace"], meta["name"], container, window_s, age_s, now)
+                if failure:
+                    failures.append(failure)
+        return failures, result
 
     def restart_pods(
         self,
@@ -874,9 +1060,7 @@ class KubernetesClient:
             {"op": "test", "path": f"{path}/name", "value": name},
             {"op": "replace", "path": path, "value": spec},
         ]
-        result = self._run_kubectl(
-            f"patch deployment {deployment} -n {namespace} --type=json -p {shlex.quote(json.dumps(patch))}"
-        )
+        result = self.patch("deployment", deployment, namespace, patch, patch_type="json", timeout=60)
         if not result.success:
             return result
         return self.wait_for_rollout(namespace, "deployment", deployment, timeout=timeout)
@@ -998,12 +1182,96 @@ class KubernetesClient:
 
         The values under "data" are still base64-encoded, as the API returns them.
         """
-        secret, result = self._get_json(f"get secret {name} -n {namespace} -o json", timeout=30)
-        return secret or {}, result
+        return self._get_object("secret", name, namespace)
+
+    def get_configmap(self, name: str, namespace: str) -> tuple[dict, CommandResult]:
+        """Get a ConfigMap as its JSON object, empty when it cannot be read."""
+        return self._get_object("configmap", name, namespace)
+
+    def _get_object(self, kind: str, name: str, namespace: str) -> tuple[dict, CommandResult]:
+        """Get one object as its JSON, empty when it cannot be read."""
+        obj, result = self._get_json(f"get {kind} {name} -n {namespace} -o json", timeout=30)
+        return obj or {}, result
+
+    def patch(
+        self, kind: str, name: str, namespace: str, patch: dict | list, *, patch_type: str = "merge", timeout: int = 30
+    ) -> CommandResult:
+        """
+        Patch one object. patch_type is merge, json or strategic.
+
+        The patch goes to kubectl on stdin, so values such as secrets never appear in its arguments.
+        """
+        if patch_type not in PATCH_TYPES:
+            raise ValueError(f"patch_type must be one of {', '.join(PATCH_TYPES)}, not {patch_type!r}")
+        target = " ".join(shlex.quote(part) for part in (kind, name, "-n", namespace))
+        args = f"patch {target} --type={patch_type} --patch-file=/dev/stdin"
+        return self._run_kubectl(args, timeout=timeout, stdin_data=json.dumps(patch))
+
+    # -------------------------------------------------------------------------
+    # Argo CD Operations
+    # -------------------------------------------------------------------------
+
+    def argocd_sync(
+        self,
+        app: str,
+        namespace: str,
+        *,
+        revision: str | None = None,
+        sync_options: tuple[str, ...] | None = None,
+        prune: bool = False,
+    ) -> CommandResult:
+        """
+        Start a sync of an Argo CD Application by setting its operation for the controller to run.
+
+        This writes the Application directly, so the Argo CD API server's RBAC and sync windows do
+        not apply. With no sync_options, the sync uses the app's syncPolicy.syncOptions. The sync
+        fails without a change when another operation is in progress. With prune, the sync deletes
+        the resources the source no longer has; like `argocd app sync`, it does not prune by default.
+        The controller clears the operation when it ends; the app's status shows the result.
+        """
+        application, result = self._get_object(ARGO_APPLICATIONS, app, namespace)
+        if not application:
+            return result
+        if _argo_operation_in_progress(application):
+            return CommandResult(returncode=1, stdout="", stderr=f"another operation is in progress on {app}")
+        if sync_options is None:
+            sync_options = ((application.get("spec") or {}).get("syncPolicy") or {}).get("syncOptions") or ()
+        sync: dict = {"syncOptions": list(sync_options)} if sync_options else {}
+        if revision:
+            sync["revision"] = revision
+        if prune:
+            sync["prune"] = True
+        operation = {"initiatedBy": {"username": "production-test-framework"}, "sync": sync}
+        return self.patch(ARGO_APPLICATIONS, app, namespace, {"operation": operation})
+
+    def argocd_applications(self, namespace: str) -> tuple[list[ArgoApplication], CommandResult]:
+        """The Argo CD Applications in namespace, empty when they cannot be read."""
+        data, result = self._get_json(f"get {ARGO_APPLICATIONS} -n {namespace} -o json", timeout=30)
+        if data is None:
+            return [], result
+        return [_argo_application(item) for item in data.get("items") or []], result
 
     # -------------------------------------------------------------------------
     # Cluster Operations
     # -------------------------------------------------------------------------
+
+    def can_i(
+        self, verb: str, resource: str, namespace: str | None = None, *, subresource: str | None = None
+    ) -> tuple[bool, CommandResult]:
+        """
+        Whether the kubeconfig's user may do verb on resource, per kubectl auth can-i.
+
+        resource may name one object, e.g. "secret/auth". With no namespace the question
+        covers all namespaces. When the answer is False, the result's stdout is "no" for a
+        denial; anything else means kubectl could not ask, e.g. the cluster is unreachable.
+        """
+        scope = f"-n {namespace}" if namespace else "--all-namespaces"
+        args = f"auth can-i {verb} {resource} {scope}"
+        if subresource:
+            args += f" --subresource={subresource}"
+        result = self._run_kubectl(args, timeout=15)
+        # can-i exits 1 for "no", so the answer is read from stdout, not the exit code.
+        return result.stdout.strip() == "yes", result
 
     def apply_manifest(self, manifest: str, namespace: str) -> CommandResult:
         """

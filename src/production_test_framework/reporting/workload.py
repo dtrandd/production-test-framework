@@ -4,6 +4,7 @@
 Report a finished workload -- how it was configured, and what it produced.
 """
 
+import re
 from typing import Any
 
 from ..vllm import InferenceResult
@@ -77,9 +78,14 @@ def report_workload_result(reporter, workload, result: WorkloadResult, shape: st
     """
     Write *result* into *reporter*, in the shape that suits whatever the workload returned.
 
-    *shape* is passed through to :func:`workload_label`.
+    *shape* is passed through to :func:`workload_label`. A command workload's stdout and stderr
+    are bundled with the report.
     """
     label = workload_label(workload, shape)
+    if command := getattr(workload, "command_result", None):
+        stem = re.sub(r"[^\w.-]+", "-", label).strip("-")
+        reporter.attach_text(f"{stem}-stdout.log", command.stdout or "")
+        reporter.attach_text(f"{stem}-stderr.log", command.stderr or "")
 
     if options := getattr(workload, "benchmark_options", None):
         reporter.table(

@@ -15,6 +15,7 @@ from .host import Host
 __all__ = [
     "CONTAINER_LABEL",
     "docker_argv",
+    "docker_available",
     "force_remove_container",
     "label_args",
     "list_containers_by_label",
@@ -38,6 +39,24 @@ def docker_argv(*args: str, sudo: bool = False) -> list[str]:
     """
     prefix = ["sudo", "docker"] if sudo else ["docker"]
     return [*prefix, *args]
+
+
+def _run_docker(*args: str, sudo: bool, timeout: float) -> subprocess.CompletedProcess | None:
+    """Run a docker command, capturing its output; None when docker could not run or timed out."""
+    try:
+        return subprocess.run(
+            docker_argv(*args, sudo=sudo), capture_output=True, text=True, timeout=timeout, check=False
+        )
+    except OSError, subprocess.SubprocessError:
+        return None
+
+
+def docker_available(*, sudo: bool = False, timeout: float = 15.0) -> bool:
+    """
+    True when the docker daemon answers ``docker info`` for this user.
+    """
+    completed = _run_docker("info", sudo=sudo, timeout=timeout)
+    return completed is not None and completed.returncode == 0
 
 
 def unique_container_name(base: str) -> str:
@@ -86,17 +105,8 @@ def list_containers_by_label(label: str = CONTAINER_LABEL, *, sudo: bool = False
     """
     Container ids carrying *label*, running or not.
     """
-    try:
-        completed = subprocess.run(
-            docker_argv("ps", "--quiet", "--all", "--filter", f"label={label}", sudo=sudo),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    except OSError, subprocess.SubprocessError:
-        return []
-    if completed.returncode != 0:
+    completed = _run_docker("ps", "--quiet", "--all", "--filter", f"label={label}", sudo=sudo, timeout=timeout)
+    if completed is None or completed.returncode != 0:
         return []
     return completed.stdout.split()
 
@@ -108,14 +118,5 @@ def remove_containers_by_label(label: str = CONTAINER_LABEL, *, sudo: bool = Fal
     container_ids = list_containers_by_label(label, sudo=sudo, timeout=timeout)
     if not container_ids:
         return []
-    try:
-        subprocess.run(
-            docker_argv("rm", "--force", *container_ids, sudo=sudo),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    except OSError, subprocess.SubprocessError:
-        pass
+    _run_docker("rm", "--force", *container_ids, sudo=sudo, timeout=timeout)
     return container_ids

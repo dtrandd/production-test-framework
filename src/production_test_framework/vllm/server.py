@@ -35,12 +35,16 @@ from .model_fit import (
     model_footprint,
     rope_override_problem,
 )
+from .mooncake_store import MooncakeStore, master_answers, master_metrics_url
+from .push_patches import PushPatchError, push_heartbeat_image, push_router_image
 
 __all__ = [
     "AMD",
     "GPU_VENDORS",
     "KV_CONNECTORS",
     "NVIDIA",
+    "PULL_KV_LEASE_S",
+    "PUSH_VLLM_IMAGES",
     "ROCM_VLLM_IMAGE",
     "ROUTER_IMAGE",
     "VLLM_IMAGE",
@@ -55,7 +59,9 @@ __all__ = [
     "aggregated_workers",
     "check_docker",
     "check_image_fits",
+    "default_image",
     "check_model_fits",
+    "cuda_cache",
     "detect_gpus",
     "disaggregated_workers",
     "gpu_memory",
@@ -83,7 +89,18 @@ REMOVE_TIMEOUT = 120.0
 WORKER_BASE_PORTS = {"prefill": 8100, "decode": 8200}
 NIXL_SIDE_CHANNEL_BASE_PORT = 5600
 
-KV_CONNECTORS = {"nixl": "NixlConnector"}
+#: Decode pulls the KV cache from prefill, or prefill pushes it. NixlConnector's transfer_mode pushes
+#: too, but vLLM before 0.34 ignores it and pulls.
+KV_CONNECTORS = {"nixl": "NixlConnector", "nixl-push": "NixlPushConnector"}
+#: How long prefill holds a request's KV cache for decode to pull, up from vLLM's 30 s, which a
+#: request waiting on a busy decode outlasts
+PULL_KV_LEASE_S = 480
+
+#: Where the NVIDIA driver keeps kernels it compiles for a GPU a library has no binary for, such as
+#: vLLM's FlashAttention on Blackwell; kept on the host, so only the first container compiles them.
+CONTAINER_CUDA_CACHE = "/root/.nv/ComputeCache"
+#: The driver's largest allowed CUDA_CACHE_MAXSIZE.
+CUDA_CACHE_MAX_BYTES = 4 * 1024**3
 
 ROUTER_IMAGE = "vllm/vllm-router:v0.1.17"
 #: Workers in each pool taken in turn, and no retries or circuit breaking, so a run measures the
@@ -123,6 +140,18 @@ class VllmError(Exception):
 
 #: The vLLM image built for each vendor's GPUs.
 VLLM_IMAGES = {NVIDIA: VLLM_IMAGE, AMD: ROCM_VLLM_IMAGE}
+#: The image for each vendor's GPUs when prefill pushes the KV cache or workers use a Mooncake store,
+#: which need vLLM 0.34.
+PUSH_VLLM_IMAGES = {NVIDIA: "vllm/vllm-openai:v0.34.0", AMD: ROCM_VLLM_IMAGE}
+
+
+def default_image(vendor: GpuVendor, kv_transfer: str | None = None, store: bool = False) -> str:
+    """
+    The vLLM image for *vendor*'s GPUs, one with NixlPushConnector when *kv_transfer* is nixl-push
+    and with MooncakeStoreConnector when the workers use a *store*.
+    """
+    return (PUSH_VLLM_IMAGES if kv_transfer == "nixl-push" or store else VLLM_IMAGES)[vendor]
+
 
 #: What to check on the target when a vendor's GPUs cannot be used.
 GPU_HINTS = {NVIDIA: NVIDIA_HINT, AMD: AMD_HINT}
@@ -297,6 +326,13 @@ def hf_cache(host: Host, local_hf_home: str | None = None) -> str:
     return host.getenv("HF_HOME") or f"{host.home}/.cache/huggingface"
 
 
+def cuda_cache(host: Host) -> str:
+    """The CUDA compile cache vLLM's containers mount on NVIDIA GPUs: ``~/.cache/vllm-cuda`` on *host*."""
+    if host.local:
+        return str(Path("~/.cache/vllm-cuda").expanduser())
+    return f"{host.home}/.cache/vllm-cuda"
+
+
 def check_docker(host: Host) -> None:
     """Raise :class:`VllmError` when docker does not work for this user on *host*."""
     info = host.run(docker_argv("info", "--format", "{{.ServerVersion}}"))
@@ -432,9 +468,15 @@ class VllmDeployment:
     vLLM containers on *host* serving *model* at *url*: *workers* from :func:`aggregated_workers`
     or :func:`disaggregated_workers`, the latter behind vLLM Router on *url*'s port. *args* are the
     ``vllm serve`` flags beyond model, port and tensor parallelism, as ``{flag_name: value}``; a
-    mapping goes as JSON. *env* is set in each vLLM container, over the image's own. Containers
-    are named after *name* and their logs saved to *log_dir*.
+    mapping goes as JSON. *env* is set in each vLLM container, over the image's own. On NVIDIA
+    GPUs the containers share *cuda_cache_dir* (default :func:`cuda_cache`) on the host for the
+    kernels the driver compiles. With *store*, a Mooncake master is started first and the workers
+    that use it pool their KV cache there. Containers are named after *name* and their logs saved to *log_dir*.
 
+    *kv_transfer* says who moves the KV cache from prefill to decode: ``nixl-push``, the default, has
+    prefill push it; ``nixl`` has decode pull it. When prefill pushes, :meth:`start` runs *image* with the NIXL push
+    heartbeat patch and, if *router_image* is :data:`ROUTER_IMAGE`, the router with the learning-turn
+    patch (see :mod:`.push_patches`); a *router_image* of its own runs as it is.
     :meth:`start` starts them and waits until *url* answers; :meth:`stop` removes them. Used as
     a context manager it does both, removing what it started if the start fails.
     """
@@ -448,15 +490,17 @@ class VllmDeployment:
         *,
         log_dir: Path,
         args: dict[str, Any] | None = None,
-        kv_transfer: str = "nixl",
+        kv_transfer: str = "nixl-push",
         vendor: GpuVendor = NVIDIA,
         image: str | None = None,
         env: dict[str, Any] | None = None,
         router_image: str = ROUTER_IMAGE,
         cache: str | None = None,
         hf_token: str | None = None,
+        cuda_cache_dir: str | None = None,
         name: str = "vllm",
         startup_timeout: float = STARTUP_TIMEOUT,
+        store: MooncakeStore | None = None,
     ) -> None:
         self.host = host
         self.model = model
@@ -466,13 +510,15 @@ class VllmDeployment:
         self.args = args or {}
         self.kv_transfer = kv_transfer
         self.vendor = vendor
-        self.image = image or VLLM_IMAGES[vendor]
+        self.image = image or default_image(vendor, kv_transfer if self.disaggregated else None, store is not None)
         self.env = env or {}
         self.router_image = router_image
         self.cache = cache or hf_cache(host)
+        self.cuda_cache_dir = cuda_cache_dir or cuda_cache(host)
         self.hf_token = hf_token
         self.name = name
         self.startup_timeout = startup_timeout
+        self.store = store
         self.worker_containers: list[str] = []
         self.containers: list[str] = []
 
@@ -499,13 +545,23 @@ class VllmDeployment:
         connector = KV_CONNECTORS.get(self.kv_transfer)
         if self.disaggregated and connector is None:
             raise VllmError(f"kv_transfer {self.kv_transfer!r} is not one of {', '.join(KV_CONNECTORS)}")
+        if self.disaggregated and self.kv_transfer == "nixl-push":
+            try:
+                self.image = push_heartbeat_image(self.host, self.image)
+                if self.router_image == ROUTER_IMAGE:
+                    self.router_image = push_router_image(self.host, self.router_image)
+            except PushPatchError as exc:
+                raise VllmError(str(exc)) from exc
         shared = [
             "--ipc", "host",
             "--network", "host",
             "--volume", f"{self.cache}:/root/.cache/huggingface",
             *(["--env", "HF_TOKEN"] if self.hf_token else []),
+            *self._cuda_cache_flags(),
             *(flag for key, value in self.env.items() for flag in ("--env", f"{key}={value}")),
         ]  # fmt: skip
+        if self.store:
+            self._start_store_master(self.store)
         for worker in self.workers:
             argv = [
                 "vllm", "serve", self.model,
@@ -516,14 +572,25 @@ class VllmDeployment:
                 ),
             ]  # fmt: skip
             flags = [*gpu_flags(self.vendor, worker.gpus), *shared]
+            transfer = {"kv_connector": connector, "kv_role": "kv_both"} if self.disaggregated else None
+            if transfer and self.kv_transfer == "nixl":
+                transfer["kv_connector_extra_config"] = {"kv_lease_duration": PULL_KV_LEASE_S}
+            store = self.store if self.store and self.store.uses_store(worker.role) else None
+            if store:
+                transfer = store.transfer_config(transfer)
+                flags += [flag for key, value in store.worker_env().items() for flag in ("--env", f"{key}={value}")]
+                flags += store.worker_flags()
+            if transfer:
+                argv += ["--kv-transfer-config", json.dumps(transfer)]
             if self.disaggregated:
-                argv += ["--kv-transfer-config", json.dumps({"kv_connector": connector, "kv_role": "kv_both"})]
                 flags += ["--env", f"VLLM_NIXL_SIDE_CHANNEL_PORT={worker.side_channel_port}"]
             name = unique_container_name(self.name if worker.role == "server" else f"{self.name}-{worker.role}")
             self.worker_containers.append(name)
             # mosaic-vllm's own entrypoint, made explicit for images without it, such as ROCm's.
             flags += ["--entrypoint", "/bin/bash"]
-            self._run_container(name, flags, self.image, ["-c", shlex.join(argv)])
+            self._run_container(
+                name, flags, self.image, ["-c", store.worker_command(argv) if store else shlex.join(argv)]
+            )
         for name, worker in zip(self.worker_containers, self.workers, strict=True):
             self._wait_until_serving(name, worker.url, worker.gpus)
 
@@ -544,6 +611,27 @@ class VllmDeployment:
             flags = ["--network", "host", "--ulimit", f"nofile={ROUTER_OPEN_FILES}:{ROUTER_OPEN_FILES}"]
             self._run_container(router, flags, self.router_image, command)
             self._wait_until_serving(router, self.url)
+
+    def _start_store_master(self, store: MooncakeStore) -> None:
+        metrics = master_metrics_url(self.host.hostname)
+        if master_answers(metrics):
+            raise VllmError(f"a Mooncake master already answers at {metrics}; stop it, or start vLLM without a store")
+        name = unique_container_name(f"{self.name}-mooncake-master")
+        program, *options = store.master_command()
+        self._run_container(name, ["--network", "host", "--entrypoint", program], self.image, options)
+        poll_until(lambda: master_answers(metrics) or not self._running(name), timeout=60, interval=1)
+        if not master_answers(metrics):
+            raise VllmError(f"the Mooncake master does not answer at {metrics}; its log is {self._save_log(name)}")
+
+    def _cuda_cache_flags(self) -> list[str]:
+        """The ``docker run`` flags that mount the host's CUDA compile cache, made first so the host user owns it."""
+        if self.vendor != NVIDIA:
+            return []
+        self.host.run(["mkdir", "-p", self.cuda_cache_dir])
+        return [
+            "--volume", f"{self.cuda_cache_dir}:{CONTAINER_CUDA_CACHE}",
+            "--env", f"CUDA_CACHE_MAXSIZE={CUDA_CACHE_MAX_BYTES}",
+        ]  # fmt: skip
 
     def worker_logs(self) -> list[str]:
         """Each vLLM server's log so far, in the order of *workers*."""

@@ -1,0 +1,79 @@
+===HOSTNAME===
+gpu-node-02
+===KERNEL===
+6.8.0-45-generic
+===OS_RELEASE===
+PRETTY_NAME="Ubuntu 24.04.1 LTS"
+NAME="Ubuntu"
+===SSH_CONNECTION===
+198.51.100.5 50023 198.51.100.22 22
+===LSCPU===
+{"lscpu": [{"field": "Architecture:", "data": "x86_64"}, {"field": "CPU(s):", "data": "384"}, {"field": "Vendor ID:", "data": "AuthenticAMD"}, {"field": "Model name:", "data": "AMD EPYC 9654 96-Core Processor"}, {"field": "Core(s) per socket:", "data": "96"}, {"field": "Socket(s):", "data": "2"}, {"field": "CPU max MHz:", "data": "3707.8120"}]}
+===MEMINFO===
+MemTotal:       1584923648 kB
+===LSPCI===
+0000:05:00.0 Processing accelerators [1200]: Advanced Micro Devices, Inc. [AMD/ATI] Aqua Vanjaram [Instinct MI300X] [1002:74a1]
+0000:26:00.0 Processing accelerators [1200]: Advanced Micro Devices, Inc. [AMD/ATI] Aqua Vanjaram [Instinct MI300X] [1002:74a1]
+0000:46:00.0 Processing accelerators [1200]: Advanced Micro Devices, Inc. [AMD/ATI] Aqua Vanjaram [Instinct MI300X] [1002:74a1]
+===NVIDIA_SMI_VERSION===
+
+===NVIDIA_PROC===
+
+===NVIDIA_GPUS===
+
+===AMD_SMI_VERSION===
+AMDSMI Tool: 24.5.1+c5106a9 | AMDSMI Library version: 24.5.2.0 | ROCm version: 6.1.2
+===AMD_SMI_STATIC===
+{"gpu_data": [{"gpu": 0, "asic": {"market_name": "AMD Instinct MI300X", "vendor_id": "0x1002"}, "bus": {"bdf": "0000:05:00.0"}, "vram": {"type": "HBM", "size": {"value": 196592, "unit": "MB"}}}, {"gpu": 1, "asic": {"market_name": "AMD Instinct MI300X", "vendor_id": "0x1002"}, "bus": {"bdf": "0000:26:00.0"}, "vram": {"type": "HBM", "size": {"value": 196592, "unit": "MB"}}}]}
+===ROCM_SMI===
+
+===AMDGPU_VERSION===
+6.7.0
+===ROCM_VERSION===
+6.1.2-119
+===HIP===
+6.1.40093-bd86f1708
+===CUDA_JSON===
+
+===NVCC===
+
+===LDCONFIG===
+	librccl.so.1 (libc6,x86-64) => /opt/rocm/lib/librccl.so.1
+===NCCL_H===
+
+===CUDNN_H===
+
+===PACKAGES===
+ii rccl 2.18.6.60102-119~24.04
+ii amd-container-toolkit 1.0.0
+ii rdma-core 50.0-2build2
+===OFED===
+
+===DOCKER===
+
+===CONTAINERD===
+containerd github.com/containerd/containerd v1.7.12 71909c1814c544ac47ab91d2e8b84718e517bb99
+===NVIDIA_CTK===
+
+===AMD_CTK===
+
+===FABRIC_MANAGER===
+
+===DCGM===
+
+===IP_ADDR===
+[{"ifname": "lo", "link_type": "loopback", "operstate": "UNKNOWN", "flags": ["LOOPBACK", "UP", "LOWER_UP"], "address": "00:00:00:00:00:00", "addr_info": [{"family": "inet", "local": "127.0.0.1", "prefixlen": 8}]}, {"ifindex": 1, "ifname": "enp1s0f0", "flags": ["BROADCAST", "MULTICAST", "UP", "LOWER_UP"], "mtu": 1500, "operstate": "UP", "link_type": "ether", "address": "02:00:00:00:02:01", "master": "bond0", "addr_info": [{"family": "inet6", "local": "fe80::1", "prefixlen": 64, "scope": "link"}]}, {"ifindex": 1, "ifname": "enp1s0f1", "flags": ["BROADCAST", "MULTICAST", "UP", "LOWER_UP"], "mtu": 1500, "operstate": "UP", "link_type": "ether", "address": "02:00:00:00:02:01", "master": "bond0", "addr_info": [{"family": "inet6", "local": "fe80::1", "prefixlen": 64, "scope": "link"}]}, {"ifindex": 1, "ifname": "bond0", "flags": ["BROADCAST", "MULTICAST", "UP", "LOWER_UP"], "mtu": 1500, "operstate": "UP", "link_type": "ether", "address": "02:00:00:00:02:01", "addr_info": [{"family": "inet", "local": "198.51.100.22", "prefixlen": 24, "scope": "global"}, {"family": "inet6", "local": "fe80::1", "prefixlen": 64, "scope": "link"}]}, {"ifindex": 1, "ifname": "ens10np0", "flags": ["BROADCAST", "MULTICAST", "UP", "LOWER_UP"], "mtu": 1500, "operstate": "UP", "link_type": "ether", "address": "02:00:00:00:02:10", "addr_info": [{"family": "inet", "local": "203.0.113.22", "prefixlen": 24, "scope": "global"}, {"family": "inet6", "local": "fe80::1", "prefixlen": 64, "scope": "link"}]}]
+===IP_ROUTE===
+[{"dst": "default", "gateway": "198.51.100.1", "dev": "bond0", "flags": []}]
+===NET_SYSFS===
+bond0 50000 virt
+enp1s0f0 25000 phys
+enp1s0f1 25000 phys
+ens10np0 400000 phys
+lo - virt
+===RDMA===
+bnxt_re0 ens10np0
+===LLDP===
+
+===BMC===
+

@@ -460,3 +460,59 @@ def test_status_without_components() -> None:
     )
     status = switch.status
     assert (status.hostname, status.uptime, status.model) == ("nexus", None, None)
+
+
+# --- IPv6 routing and router advertisements ------------------------------------
+
+_IPV6 = f"{_SVI}/routed-vlan/ipv6"
+_GLOBAL = {"ip": "fd00::1", "config": {"ip": "fd00::1", "prefix-length": 64}}
+_LINK_LOCAL = {"ip": "fe80::1", "config": {"ip": "fe80::1", "prefix-length": 64}}
+
+
+def _ipv6(ra: dict | None = None, addresses: tuple[dict, ...] = (_GLOBAL,)) -> dict[str, Any]:
+    ipv6: dict[str, Any] = {}
+    if addresses:
+        ipv6["addresses"] = {"address": list(addresses)}
+    if ra is not None:
+        ipv6["router-advertisement"] = ra
+    return ipv6
+
+
+def test_ipv6_routing_is_not_supported() -> None:
+    switch, _ = _switch()
+    with pytest.raises(SwitchNotSupportedError):
+        switch.ipv6_routing()
+
+
+@pytest.mark.parametrize(
+    ("ipv6", "expected"),
+    [
+        (_ipv6({"config": {"suppress": False, "lifetime": 1800}}), 1800),
+        (_ipv6({"state": {"suppress": False, "lifetime": 600}}), 600),
+        (_ipv6({"config": {"lifetime": 900}, "state": {"lifetime": 1800}}), 1800),
+        (_ipv6({"config": {"suppress": False}}), 1800),
+        (_ipv6(), 1800),
+        (_ipv6({"config": {"suppress": True, "lifetime": 1800}}), None),
+        (_ipv6({"state": {"suppress": True}, "config": {"lifetime": 1800}}), None),
+        (_ipv6({"config": {"suppress": False}, "state": {"suppress": True, "lifetime": 1800}}), None),
+        (_ipv6({"config": {"enable": False, "lifetime": 1800}}), None),
+        (_ipv6({"state": {"enable": "false"}}), None),
+        (_ipv6({"config": {"lifetime": 1800}}, addresses=()), None),
+        (_ipv6({"config": {"lifetime": 1800}}, addresses=(_LINK_LOCAL,)), None),
+        (_ipv6({"config": {"lifetime": 900}}, addresses=(_LINK_LOCAL, _GLOBAL)), 900),
+    ],
+)
+def test_router_advertisement_reads_state_over_config(ipv6: dict, expected: int | None) -> None:
+    switch, _ = _switch({(_IPV6,): _response((_IPV6, ipv6))})
+    assert switch.router_advertisement("5") == expected
+
+
+def test_router_advertisement_without_an_svi() -> None:
+    switch, _ = _switch({(_IPV6,): gnmi_client.PathNotFound("no vlan5")})
+    assert switch.router_advertisement("5") is None
+
+
+def test_router_advertisement_with_an_unreadable_lifetime_is_an_error() -> None:
+    switch, _ = _switch({(_IPV6,): _response((_IPV6, _ipv6({"state": {"lifetime": "soon"}})))})
+    with pytest.raises(SwitchAPIError, match="router lifetime"):
+        switch.router_advertisement("5")

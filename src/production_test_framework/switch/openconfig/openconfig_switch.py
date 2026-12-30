@@ -19,6 +19,8 @@ NI is ``network-instances/network-instance[name=<network_instance>]``:
     set_port_fec          -> ethernet/config/fec-mode
     svi_address           -> interfaces/interface[name=<svi>]/routed-vlan
     set_svi_address       -> interfaces/interface[name=<svi>]/routed-vlan
+    ipv6_routing          -> no OpenConfig model, raises SwitchNotSupportedError
+    router_advertisement  -> interfaces/interface[name=<svi>]/routed-vlan/ipv6/router-advertisement
 
 Whatever the switch does not implement raises SwitchNotSupportedError.
 """
@@ -43,7 +45,7 @@ from production_test_framework.switch.models import (
     SviAddress,
     Vlan,
 )
-from production_test_framework.switch.network_switch import NetworkSwitch, parse_svi_address
+from production_test_framework.switch.network_switch import DEFAULT_ROUTER_LIFETIME, NetworkSwitch, parse_svi_address
 from production_test_framework.switch.openconfig import openconfig_models as oc
 from production_test_framework.switch.openconfig.gnmi_client import (
     GnmiClient,
@@ -255,11 +257,33 @@ class OpenConfigSwitch(NetworkSwitch):
         routed = dig(interfaces[0], "routed-vlan") if interfaces else {}
         for family in ("ipv4", "ipv6"):
             for address in list_entries(routed, family, "addresses", "address"):
-                ip = oc.entry_key(address, "ip")
-                length = dig(address, "config").get("prefix-length", dig(address, "state").get("prefix-length"))
-                if ip and length is not None and not (parsed := ip_interface(f"{ip}/{length}")).is_link_local:
+                if parsed := _global_address(address):
                     return parsed
         return None
+
+    def ipv6_routing(self) -> bool:
+        """Not readable: OpenConfig has no switch-wide IPv6 routing leaf, and switches such as EOS
+        have a setting outside the model."""
+        raise SwitchNotSupportedError("switch-wide IPv6 routing has no OpenConfig model")
+
+    def router_advertisement(self, vlan_id: str) -> int | None:
+        """From the SVI's routed-vlan/ipv6/router-advertisement, the state over the config.
+
+        Without a reported lifetime, the RFC 4861 default.
+        """
+        path = f"interfaces/interface[name={self._svi_name.format(vlan_id)}]/routed-vlan/ipv6"
+        interfaces = list_entries(self._gnmi.get(path), "interfaces", "interface")
+        ipv6 = dig(interfaces[0], "routed-vlan", "ipv6") if interfaces else {}
+        if not any(_global_address(address) for address in list_entries(ipv6, "addresses", "address")):
+            return None
+        ra = {**dig(ipv6, "router-advertisement", "config"), **dig(ipv6, "router-advertisement", "state")}
+        if ra.get("suppress") in (True, "true") or ra.get("enable") in (False, "false"):
+            return None
+        lifetime = ra.get("lifetime", DEFAULT_ROUTER_LIFETIME)
+        try:
+            return int(lifetime)
+        except (TypeError, ValueError) as exc:
+            raise SwitchAPIError(f"vlan{vlan_id} reports an unreadable router lifetime: {lifetime!r}") from exc
 
     def set_svi_address(self, vlan_id: str, address: SviAddress | str | None) -> None:
         """Make address the SVI's only address, or remove the SVI for None."""
@@ -321,3 +345,13 @@ class OpenConfigSwitch(NetworkSwitch):
         if not match:
             raise SwitchAPIError(f"port {port_id}: can't choose RS(528) or RS(544) for port speed {speed or 'unknown'}")
         return int(match.group(1))
+
+
+def _global_address(address: dict[str, Any]) -> SviAddress | None:
+    """An OpenConfig address entry as an interface address; None when incomplete or link-local."""
+    ip = oc.entry_key(address, "ip")
+    length = dig(address, "config").get("prefix-length", dig(address, "state").get("prefix-length"))
+    if not ip or length is None:
+        return None
+    parsed = ip_interface(f"{ip}/{length}")
+    return None if parsed.is_link_local else parsed

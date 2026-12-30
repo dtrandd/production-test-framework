@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Delos Data, Inc.
+#
+# Run configuration for `production-test`. Every key is optional; command-line flags
+# override this file, and `--set key.path=value` overrides both.
+
+# A cluster configuration file to start from. Discovery probes its machines and
+# fills in what the file leaves out; values the file sets are kept.
+# inventory: cluster.yaml
+
+# Stages `production-test run` performs, in order.
+stages: [discover]
+
+seeds:
+  # Addresses to probe over SSH, as host, IP or user@host.
+  hosts: []
+  # IPv4 networks to sweep for hosts answering on TCP port 22 (at most a /16 in total).
+  cidrs: [198.51.100.0/24]
+
+ssh:
+  # Login user, unless a seed names one. Key or agent SSH, unless askPassword is set.
+  user: ubuntu
+  # Extra ssh -o options, e.g. a key. A new host key is accepted and a changed one refused,
+  # unless StrictHostKeyChecking is set here.
+  options: []
+  # Hosts probed at once, and seconds allowed per host.
+  concurrency: 16
+  timeout: 120
+  # Prompt for a username and password for hosts that refuse key authentication
+  # (needs a terminal); same as --ask-password / -k.
+  askPassword: false
+
+discovery:
+  # Networks whose interfaces are management (frontend) or data plane (backend). These
+  # override the built-in rules: the SSH/default-route NIC is frontend, and RDMA-capable
+  # or 100G+ NICs are backend.
+  frontendCidrs: []
+  backendCidrs: []
+  # Read the MAC tables of the inventory's switches to place NICs on switch ports.
+  querySwitches: false
+  # Seconds to wait for port 22 while sweeping.
+  scanTimeout: 1.0
+
+output:
+  dir: results/production-test
+
+logging:
+  # Console level; the log file always records DEBUG.
+  level: INFO
+  # file: results/production-test/production-test.log

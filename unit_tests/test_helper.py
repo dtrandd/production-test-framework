@@ -3,6 +3,8 @@
 
 """Unit tests for helper module."""
 
+import os
+import socket
 import threading
 import time
 from unittest.mock import MagicMock, patch
@@ -15,6 +17,8 @@ from production_test_framework.helper import (
     fitted_rise,
     get_mimir_base_url,
     is_localhost,
+    local_port_in_use,
+    parallel_map,
     ping,
     poll_until,
     query_mimir,
@@ -123,6 +127,30 @@ class TestRunCancellableCommand:
         assert "timed out" in r.stderr.lower()
         assert time.monotonic() - start < 10
 
+    @pytest.mark.parametrize("keep_terminal", [False, True])
+    def test_child_session_and_group(self, keep_terminal):
+        r = run_cancellable_command(
+            ["python3", "-c", "import os; print(os.getsid(0), os.getpgid(0), os.getpid())"],
+            timeout=10.0,
+            cancel_event=threading.Event(),
+            keep_terminal=keep_terminal,
+        )
+        sid, pgid, pid = (int(v) for v in r.stdout.split())
+        assert pgid == pid
+        assert (sid == os.getsid(0)) is keep_terminal
+
+    def test_timeout_with_keep_terminal_terminates_the_group(self):
+        start = time.monotonic()
+        r = run_cancellable_command(
+            ["/bin/sh", "-c", "sleep 60 & sleep 60"],
+            timeout=0.4,
+            cancel_event=threading.Event(),
+            poll_interval=0.1,
+            keep_terminal=True,
+        )
+        assert "timed out" in r.stderr.lower()
+        assert time.monotonic() - start < 10
+
 
 class TestIsLocalhost:
     """Tests for is_localhost."""
@@ -191,6 +219,42 @@ class TestCheckTcpConnectivity:
             check_tcp_connectivity("localhost", 80, timeout=10.0)
 
             mock_sock.settimeout.assert_called_once_with(10.0)
+
+
+class TestLocalPortInUse:
+    """Tests for local_port_in_use, against real sockets."""
+
+    def test_listening_port_is_in_use(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen()
+            assert local_port_in_use(server.getsockname()[1], host="127.0.0.1") is True
+
+    def test_closed_port_is_free(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        assert local_port_in_use(port, host="127.0.0.1") is False
+
+
+class TestParallelMap:
+    def test_results_in_order(self):
+        assert parallel_map(lambda n: n * 2, [3, 1, 2], max_workers=2) == [6, 2, 4]
+
+    def test_an_error_cancels_the_calls_not_yet_started(self):
+        release, started = threading.Event(), []
+
+        def work(n):
+            started.append(n)
+            if n == 0:
+                raise KeyboardInterrupt
+            release.wait(5)
+
+        with pytest.raises(KeyboardInterrupt):
+            parallel_map(work, range(10), max_workers=2)
+        release.set()
+        time.sleep(0.2)
+        assert len(started) <= 3  # each worker can take one more item before the cancel lands
 
 
 class TestPollUntil:

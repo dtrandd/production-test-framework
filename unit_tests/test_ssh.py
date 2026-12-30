@@ -5,6 +5,8 @@
 
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from production_test_framework.ssh import (
     CommandResult,
     SSHExecutor,
@@ -103,6 +105,7 @@ class TestSSHExecutor:
         assert result.success is False
         assert result.returncode == -1
         assert "Connection refused" in result.stderr
+        mock_ssh_cls.return_value.close.assert_called_once()
 
     @patch("production_test_framework.ssh.paramiko.SSHClient")
     def test_run_kubectl_builds_correct_command(self, mock_ssh_cls, lgtm_config):
@@ -329,3 +332,11 @@ class TestWaitForSSHPasswordLogin:
         assert result.success is False
         assert result.stderr == "refused"
         assert mock_login.call_count == 1
+
+
+class TestKnownHosts:
+    @pytest.mark.parametrize("check", [True, False])
+    def test_loads_known_hosts_only_when_asked(self, lgtm_config, check):
+        with patch("production_test_framework.ssh.paramiko.SSHClient") as client_class:
+            SSHExecutor(lgtm_config, password="pw", check_known_hosts=check).run("true")
+        assert client_class.return_value.load_system_host_keys.called is check

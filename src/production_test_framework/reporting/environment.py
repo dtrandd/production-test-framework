@@ -9,14 +9,22 @@ GPUs of a host reached over SSH and the workload profile a run targeted.
 
 import os
 import platform
-import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from ..gpus import parse_amd_smi_json
+from ..gpus import (
+    parse_amd_smi_gpus,
+    parse_amd_smi_json,
+    parse_amd_smi_versions,
+    parse_driver_versions,
+    parse_kmd_version,
+    parse_nvidia_smi_csv,
+)
 from ..helper import is_localhost, run_command
+from ..host import is_auth_failure
+from ..ssh import CommandResult
 
 __all__ = [
     "benchmark_option_rows",
@@ -84,14 +92,23 @@ def runner_rows() -> list[list[str]]:
     ]
 
 
+#: Where the version comes from when *path* is not a git checkout, e.g. a copy of the tree: set
+#: by whoever copied it, else by GitLab CI.
+_VERSION_VARIABLES = ("CODE_VERSION", "CI_COMMIT_SHORT_SHA")
+
+
 def git_rows(path: Path | None = None, label: str = "code under test") -> list[list[str]]:
     """
-    Which commit of *path*'s checkout the run used, and whether it was modified.
+    Which commit of *path*'s checkout the run used, and whether it was modified; when it is not a
+    checkout, the first of :data:`_VERSION_VARIABLES` that is set.
     """
     root = Path(path) if path is not None else Path.cwd()
     describe, reason = command_output(["git", "-C", str(root), "rev-parse", "--short", "HEAD"])
     if describe is None:
-        return [[label, f"not collected -- {reason}"]]
+        for name in _VERSION_VARIABLES:
+            if version := os.getenv(name):
+                return [[label, f"{version} (from {name}; not a git checkout)"]]
+        return [[label, f"not collected -- {reason} (set {_VERSION_VARIABLES[0]} to name the version)"]]
 
     branch, _ = command_output(["git", "-C", str(root), "rev-parse", "--abbrev-ref", "HEAD"])
     status, _ = command_output(["git", "-C", str(root), "status", "--porcelain"], timeout=15.0)
@@ -140,42 +157,14 @@ def run_rows(config, checkout: Path | str | None = None) -> list[list[str]]:
 # =============================================================================
 
 
-def parse_driver_versions(version_text: str) -> dict[str, str]:
-    """
-    Pull the version fields out of ``nvidia-smi --version`` or a plain ``nvidia-smi`` header.
-    """
-    raw: dict[str, str] = {}
-    for key, pattern in (
-        ("nvidia-smi", r"NVIDIA-SMI version\s*:\s*(\S+)"),
-        ("NVML", r"NVML version\s*:\s*(\S+)"),
-        ("KMD", r"KMD version\s*:\s*(\S+)"),
-        ("cuda_umd", r"CUDA UMD version\s*:\s*(\S+)"),
-        ("driver_field", r"DRIVER version\s*:\s*(\S+)"),
-        ("cuda_field", r"^\s*CUDA version\s*:\s*(\S+)"),
-        ("driver_header", r"Driver Version:\s*(\S+)"),
-        ("cuda_header", r"CUDA Version:\s*(\S+)"),
-    ):
-        if match := re.search(pattern, version_text, re.IGNORECASE | re.MULTILINE):
-            value = match.group(1)
-
-            if not value.lower().startswith("deprecated"):
-                raw[key] = value
-
-    found = {key: raw[key] for key in ("nvidia-smi", "NVML", "KMD") if key in raw}
-
-    if driver := raw.get("driver_field") or raw.get("driver_header") or raw.get("KMD"):
-        found["driver"] = driver
-    if cuda := raw.get("cuda_umd") or raw.get("cuda_field") or raw.get("cuda_header"):
-        found["CUDA"] = cuda
-    return found
-
-
 _GPU_INFO_SCRIPT = (
     "nvidia-smi --version 2>/dev/null || nvidia-smi 2>/dev/null; "
     "echo '===KMD==='; cat /proc/driver/nvidia/version 2>/dev/null; "
     "echo '===GPUS==='; nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader 2>/dev/null; "
     "echo '===AMD==='; amd-smi version 2>/dev/null; "
-    "echo '===AMDGPUS==='; amd-smi static --asic --json 2>/dev/null"
+    "echo '===AMDGPUS==='; amd-smi static --asic --json 2>/dev/null; "
+    # Succeed whichever vendor's tool is missing: the parsers tell what each one found.
+    "true"
 )
 
 
@@ -188,13 +177,10 @@ def amd_rows(version_text: str, inventory: str, label: str) -> list[list[str]]:
         gpus = parse_amd_smi_json(inventory)
     except ValueError:
         return []
-    names = [str((gpu.get("asic") or {}).get("market_name") or "AMD GPU") for gpu in gpus]
+    names = [gpu.model for gpu in parse_amd_smi_gpus(gpus)]
     if not names:
         return []
-    rows = []
-    for name, pattern in (("amd-smi", r"AMDSMI Tool:\s*([^\s|]+)"), ("ROCm", r"ROCm version:\s*([^\s|]+)")):
-        if (match := re.search(pattern, version_text)) and match.group(1) != "N/A":
-            rows.append([f"{name} version ({label})", match.group(1)])
+    rows = [[f"{name} version ({label})", version] for name, version in parse_amd_smi_versions(version_text).items()]
     rows.append([f"GPUs ({label})", f"{len(names)}x {', '.join(sorted(set(names)))}"])
     return rows
 
@@ -245,7 +231,7 @@ def gpu_rows(host: str | None) -> list[list[str]]:
         detail = reason.rstrip(". ")
         if local:
             return [["GPU driver", f"not collected -- {detail}"]]
-        auth_failure = any(word in reason.lower() for word in ("denied", "authentication"))
+        auth_failure = is_auth_failure(CommandResult(255, "", reason))
         hint = (
             " Set GPU_INFO_SSH_USER if the cluster login differs."
             if auth_failure and not os.getenv("GPU_INFO_SSH_USER")
@@ -259,8 +245,8 @@ def gpu_rows(host: str | None) -> list[list[str]]:
 
     versions = parse_driver_versions(version_text)
 
-    if "KMD" not in versions and (match := re.search(r"NVRM version:.*?(\d+\.\d+(?:\.\d+)?)", kmd_text)):
-        versions["KMD"] = match.group(1)
+    if "KMD" not in versions and (kmd := parse_kmd_version(kmd_text)):
+        versions["KMD"] = kmd
 
     rows: list[list[str]] = []
     for name in ("driver", "CUDA", "KMD", "nvidia-smi", "NVML"):
@@ -269,10 +255,9 @@ def gpu_rows(host: str | None) -> list[list[str]]:
     if "open kernel module" in kmd_text.lower():
         rows.append([f"KMD variant ({label})", "open kernel modules"])
 
-    gpu_lines = [line for line in inventory.splitlines() if "," in line]
-    if gpu_lines:
-        names = sorted({line.split(",", 2)[1].strip() for line in gpu_lines})
-        rows.append([f"GPUs ({label})", f"{len(gpu_lines)}x {', '.join(names)}"])
+    if nvidia_gpus := parse_nvidia_smi_csv(inventory):
+        names = sorted({gpu.model for gpu in nvidia_gpus})
+        rows.append([f"GPUs ({label})", f"{len(nvidia_gpus)}x {', '.join(names)}"])
     else:
         amd_version, _, amd_inventory = amd_text.partition("===AMDGPUS===")
         rows += amd_rows(amd_version, amd_inventory, label)

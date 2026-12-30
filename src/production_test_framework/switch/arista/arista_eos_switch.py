@@ -17,6 +17,8 @@ Only the commands backing the ``NetworkSwitch`` interface are wrapped:
     set_port_fec          -> interface <id> ; [no|default] error-correction encoding ...
     svi_address           -> show running-config interfaces Vlan<id>
     set_svi_address       -> interface Vlan<id> ; ip[v6] address ... / no interface Vlan<id>
+    ipv6_routing          -> show running-config section ^ipv6 unicast-routing
+    router_advertisement  -> show running-config all interfaces Vlan<id>
 
 Requires eAPI enabled on the switch (``management api http-commands``).
 """
@@ -47,6 +49,7 @@ from production_test_framework.switch.models import (
 from production_test_framework.switch.network_switch import (
     NetworkSwitch,
     parse_svi_address,
+    router_lifetime_from_config,
     svi_address_from_config,
 )
 from production_test_framework.switch.port_sort import port_id_sort_key
@@ -210,6 +213,18 @@ class AristaEosSwitch(NetworkSwitch):
                 f"{family} address {address.with_prefixlen}",
             ]
         )
+
+    def ipv6_routing(self) -> bool:
+        """Whether the running config turns IPv6 unicast routing on in the default VRF."""
+        config = self._run_text("show running-config section ^ipv6 unicast-routing")
+        return any(line.strip() == "ipv6 unicast-routing" for line in config.splitlines())
+
+    def router_advertisement(self, vlan_id: str) -> int | None:
+        """From the SVI's running config with defaults: whether an interface sends RAs by default
+        depends on its type."""
+        config = self._run_text(f"show running-config all interfaces Vlan{vlan_id}")
+        # "ipv6 nd ra disabled" and "ipv6 nd ra disabled all" both stop the periodic RAs.
+        return router_lifetime_from_config(config, off="ipv6 nd ra disabled", lifetime="ipv6 nd ra lifetime")
 
     # --- eAPI plumbing -------------------------------------------------------
 

@@ -20,6 +20,7 @@ end-to-end test run.
 - [Build & deploy](#build--deploy)
 - [Tagging a release on GitHub](#tagging-a-release-on-github)
 - [Running the test harness (Docker image)](#running-the-test-harness-docker-image)
+- [Production test](#production-test)
 - [Development](#development)
 - [License](#license)
 
@@ -40,7 +41,6 @@ vendor-neutral:
 | GPU collectives benchmarking | `nccl-tests` CLI + MPI launcher (`mpirun`) | (nccl-tests / Open MPI) |
 | Telemetry | OTLP over gRPC (OpenTelemetry) | `opentelemetry-*` |
 | Metrics query | Prometheus/Mimir HTTP API | `requests` |
-| Configuration mgmt | Ansible playbooks | `ansible-core` |
 
 The NVIDIA Cumulus switch driver, for example, talks to the switch exclusively over
 the **open NVUE REST API** — not a proprietary SDK. This keeps drivers swappable and
@@ -60,11 +60,12 @@ Runtime dependencies (see [`pyproject.toml`](pyproject.toml)):
 | --- | --- |
 | `paramiko` | SSH transport and command execution |
 | `requests` | HTTP/REST clients (NVUE, vLLM, Mimir) |
-| `ansible-core` | Runs the playbooks under [`ansible/`](ansible/) |
 | `locust` | Load generation |
 | `opentelemetry-api` / `-sdk` / `-exporter-otlp-proto-grpc` | OTLP metrics emission |
 | `qase-pytest` | Qase TestOps test reporting |
 | `docopt` | CLI argument parsing for `switch-status` |
+| `typer` / `rich` | The `production-test` command line, its live status table and log output |
+| `pydantic` / `pyaml-env` | Cluster configuration and run configuration models; `!ENV` values in YAML |
 | `pyyaml` | Environment variable declaration files (`env_vars.load_declarations`) |
 | `pip` | Runtime package management inside the image |
 
@@ -87,6 +88,9 @@ Importable API under `production_test_framework`:
 | `token_efficiency` | `token_efficiency`, `Answer`, `TokenEfficiency`, `gpu_energy_joules`, `read_graded_answers` — output tokens, time and energy per correct answer of a graded run |
 | `loadgen` | `LocustMetricsUser`, `LocustTestConfig`, `run_locust_test` |
 | `utils` | `wait_for` (generic polling) |
+| `cluster_config` | `ClusterConfig`, `Machine`, `Hardware`, `Software`, `Switch`, `Subnet`, `load_cluster_config`, `parse_cluster_config`, `ClusterConfigError` — the cluster inventory file format |
+| `gpus` | `GpuDevice`, `parse_nvidia_smi_csv`, `parse_amd_smi_gpus`, `parse_rocm_smi_gpus`, `parse_lspci_gpus`, `merge_gpu_devices`, `parse_driver_versions`, `amd_smi_json`, `GpuLink`, `gpu_links`, `parse_nvidia_smi_topology`, `parse_amd_smi_topology`, `driver_version`, `parse_nvidia_smi_driver`, `parse_amd_smi_driver` |
+| `production_test` | The `production-test` command (`cli.app`), `Runner` / `Stage` / `StatusEvent`, `RunSettings`, and the `discovery` stage |
 
 ### Checking environment variables
 
@@ -123,9 +127,13 @@ suite:
 
 ### Console script
 
-Installing the package provides a `switch-status` command-line tool
-(entry point `production_test_framework.switch.switch_status:main`) for querying
-network switch status over the NVUE REST API.
+Installing the package provides two command-line tools:
+
+- `switch-status` (entry point `production_test_framework.switch.switch_status:main`)
+  queries network switch status over the switch's REST API.
+- `production-test` (entry point `production_test_framework.production_test.cli:main`)
+  runs the production test against a GPU cluster; see the
+  [production test README](src/production_test_framework/production_test/README.md).
 
 ## Installation & usage
 
@@ -198,7 +206,8 @@ Versioning rules:
 ### Build the Docker image
 
 The image ([`Dockerfile`](Dockerfile)) bundles the package plus `kubectl`, `helm`,
-`k3d`, `uv`, and Python 3.14, and runs as a non-root user.
+`k3d`, `uv`, and Python 3.14, and runs as a non-root user. It builds for `linux/amd64`
+and `linux/arm64`; CI publishes both in one multi-arch image.
 
 ```bash
 docker build -t production-test-framework .
@@ -208,6 +217,9 @@ docker build \
   --build-arg GIT_HASH=$(git rev-parse --short HEAD) \
   --build-arg SETUPTOOLS_SCM_PRETEND_VERSION=0.3.0 \
   -t production-test-framework .
+
+# Both architectures (needs buildx; add --push to publish):
+docker buildx build --platform linux/amd64,linux/arm64 -t production-test-framework .
 ```
 
 ### Deploy (Docker Hub via CI)
@@ -278,7 +290,6 @@ Provide these to the container (via a mounted `.env` or `-e` flags). See
 | `REMOTE_USER` | SSH username for the target host |
 | `REMOTE_HOST` | Target cluster hostname/IP |
 | `CLUSTER` | Cluster name |
-| `ANSIBLE_INVENTORY_FILE` | Path to the Ansible inventory |
 | `TESTS_DIR` | Test directory override (optional) |
 | `QASE_TESTOPS_API_TOKEN` | Qase reporting token (optional) |
 
@@ -316,6 +327,17 @@ docker run -it --rm \
   -v /path/to/your/tests:/app/tests:ro \
   production-test-framework
 ```
+
+## Production test
+
+The production test is an FSL-licensed command-line test for GPU clusters,
+`production-test`, which you run with uv or from the Docker image. It runs a sequence of
+stages against a cluster and shows each step's state live. The first stage, discovery,
+finds the cluster's hosts, GPUs (NVIDIA and AMD), networks, switches, drivers and
+libraries, and writes them as a cluster inventory for you to review.
+
+See [`src/production_test_framework/production_test/README.md`](src/production_test_framework/production_test/README.md)
+for setup and usage.
 
 ## Development
 

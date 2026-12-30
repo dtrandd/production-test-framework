@@ -19,11 +19,13 @@ import datetime as dt
 import html
 import logging
 import re
+import tarfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
 
+from .artifacts import EMBED_LIMIT, ArtifactMode, Attachment, bundle_artifacts, download_link_html
 from .assets import Logo
 from .formatting import (
     STATUS_CLASS,
@@ -154,6 +156,7 @@ class Reporter:
         logo: Logo | None = None,
         category_order: list[str] | None = None,
         max_failure_snippets: int = DEFAULT_MAX_FAILURE_SNIPPETS,
+        artifacts: ArtifactMode | str = ArtifactMode.EMBED,
     ):
         self._path = path
         self._format = ReportFormat(fmt)
@@ -165,6 +168,10 @@ class Reporter:
         self._sections: list[tuple[str, list[Table | _Note | _Output | _Figure]]] = []
         self._outcomes: list[_Outcome] = []
         self._header_tables: list[Table] = []
+        self._artifact_mode = ArtifactMode(artifacts)
+        self._attachments: list[Attachment] = []
+        self._artifacts_html = ""
+        self._artifacts_md = ""
 
     @property
     def writes_file(self) -> bool:
@@ -181,6 +188,63 @@ class Reporter:
     @property
     def title(self) -> str:
         return self._title
+
+    # -- run artifacts -------------------------------------------------------------------
+
+    def attach_artifacts(self, *paths: Path | str, exclude: tuple[str, ...] = ()) -> None:
+        """
+        Bundle *paths*, files or directories, with the report when the run finishes (see
+        :meth:`finish`); files and folders anywhere in a directory whose name matches a glob in
+        *exclude* are left out.
+        """
+        for path in paths:
+            attachment = Attachment(Path(path), tuple(exclude))
+            if attachment not in self._attachments:
+                self._attachments.append(attachment)
+
+    def attach_text(self, name: str, text: str) -> None:
+        """Bundle *text* as a file called *name*, for output a run kept only in memory."""
+        self._attachments.append(Attachment(Path(name), text=text))
+
+    def finish(self) -> Path | None:
+        """
+        Bundle the attached artifacts and write the report a last time, with a link to download
+        them at the top: from the HTML itself, or from a file beside the report when the bundle
+        is past :data:`~.artifacts.EMBED_LIMIT`, the report is Markdown, or the mode is ``file``.
+
+        Returns the bundle's path when it was too large to embed, else None.
+        """
+        oversize = None
+        try:
+            if self._path is not None and self._attachments and self._artifact_mode is not ArtifactMode.NONE:
+                oversize = self._bundle_artifacts(self._path)
+        except (OSError, MemoryError, tarfile.TarError) as exc:
+            logger.warning("Could not bundle the run artifacts; the report has no download link: %s", exc)
+        finally:
+            self.flush()
+        return oversize
+
+    def _bundle_artifacts(self, path: Path) -> Path | None:
+        """Bundle the attachments and set the download link; the bundle's path if too large to embed."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        bundle = bundle_artifacts(self._attachments, f"{path.stem}-artifacts", path.parent)
+        if bundle is None:
+            return None
+        target = path.with_name(bundle.name)
+        embed = (
+            self._artifact_mode is ArtifactMode.EMBED
+            and self._format is ReportFormat.HTML
+            and bundle.size <= EMBED_LIMIT
+        )
+        try:
+            data = bundle.path.read_bytes() if embed else None
+            if not embed:
+                bundle.path.replace(target)
+        finally:
+            bundle.path.unlink(missing_ok=True)
+        self._artifacts_html = download_link_html(bundle, data)
+        self._artifacts_md = f"[Download run artifacts]({bundle.name}) ({bundle.files} files)"
+        return target.resolve() if bundle.size > EMBED_LIMIT else None
 
     # -- header tables -------------------------------------------------------------------
 
@@ -473,7 +537,7 @@ class Reporter:
             f"<header class='masthead'>{logo}<div class='titles'>"
             f"<h1>{html.escape(self._title)}</h1>"
             f"<p class='meta'>{self._started:%Y-%m-%d %H:%M:%S %Z}</p>"
-            "</div></header>"
+            f"</div>{self._artifacts_html}</header>"
             f"<p class='tally'>{chips}</p>"
             f"{environment}"
             "<h2>Test results</h2>"
@@ -490,6 +554,8 @@ class Reporter:
             f"{self._started:%Y-%m-%d %H:%M:%S %Z} — " + ", ".join(label for label, _ in self._tally()),
             "",
         ]
+        if self._artifacts_md:
+            out += [self._artifacts_md, ""]
         for table in self._header_tables:
             out += [f"## {table.title}", "", render_table_markdown(table), ""]
 

@@ -20,6 +20,7 @@ from production_test_framework.workload.agentx_workload import (
     AgentxResult,
     AgentxWorkload,
     find_artifacts,
+    plot_errors,
 )
 from production_test_framework.workload.workload import WorkloadResult, WorkloadStatus
 
@@ -198,6 +199,42 @@ class TestAgentxWorkload:
         assert find_artifacts(tmp_path / "artifacts") == tmp_path / "artifacts" / "run-1"
 
 
+class TestPlotErrors:
+    def test_keeps_only_the_error_lines(self, tmp_path):
+        log = tmp_path / "aiperf_plot.log"
+        log.write_text(
+            "08:14:18 - plot_controller - INFO - Generating single-run plots\n"
+            "08:14:18 - SingleRunPNGExporter - ERROR - Failed to generate ttft_over_time: browser closed\n"
+            "08:14:19 - SingleRunPNGExporter - WARNING - Skipping plot 'timeslices_ttft'\n",
+            encoding="utf-8",
+        )
+        assert plot_errors(log) == "Failed to generate ttft_over_time: browser closed"
+
+    def test_keeps_the_cause_on_the_lines_after_an_error(self, tmp_path):
+        log = tmp_path / "aiperf_plot.log"
+        log.write_text(
+            "14:02:24 - SingleRunPNGExporter - ERROR - Failed to generate ttft_over_time: \n"
+            "\n"
+            "Kaleido requires Google Chrome to be installed.\n"
+            "\n"
+            "    $ plotly_get_chrome\n"
+            "14:02:24 - SingleRunPNGExporter - WARNING - Filtered 1 requests\n"
+            "not an error\n",
+            encoding="utf-8",
+        )
+        assert plot_errors(log) == (
+            "Failed to generate ttft_over_time: Kaleido requires Google Chrome to be installed. $ plotly_get_chrome"
+        )
+
+    def test_cuts_long_lines(self, tmp_path):
+        log = tmp_path / "aiperf_plot.log"
+        log.write_text("x - ERROR - " + "a" * 300, encoding="utf-8")
+        assert plot_errors(log, width=10) == "a" * 10
+
+    def test_is_empty_without_a_log(self, tmp_path):
+        assert plot_errors(tmp_path / "missing.log") == ""
+
+
 class TestAgentxResult:
     @staticmethod
     def _result(tmp_path, **kwargs):
@@ -240,6 +277,11 @@ class TestReportAgentx:
         assert workload.harness.harness_ref in html
         assert "two-gpu" in html
 
+    def test_configuration_bundles_the_run_dir_less_exclusions(self, report, workload):
+        report_agentx.report_agentx_configuration(report, workload, artifact_exclude=["traces"])
+        assert report._attachments[0].path == workload.run_dir
+        assert report._attachments[0].exclude == ("traces",)
+
     def test_configuration_marks_options_queried_from_the_server(self, report, workload):
         report.start_test("t.py::a")
         report_agentx.report_agentx_configuration(report, workload, system_queried={"concurrency"})
@@ -275,6 +317,33 @@ class TestReportAgentx:
         plots = html.index("aiperf plots -- AgentX")
         assert "Data:" not in html[plots : plots + 200]
         assert "server_metrics_export.json missing or empty" in html
+
+    def test_reports_the_sessions_aiperf_replayed(self, report, workload, tmp_path):
+        call = {"conversation_id": "c", "credit_issued_ns": 0, "request_end_ns": 3e9}
+        records = [{"metadata": {**call, "x_correlation_id": name}} for name in ("a", "b")]
+        (tmp_path / "profile_export.jsonl").write_text("".join(json.dumps(record) + "\n" for record in records))
+        result = AgentxResult(run_dir=tmp_path, artifact_dir=tmp_path, aggregate=AGGREGATE, scored=SCORED)
+        report.start_test("t.py::a")
+        report_agentx.report_agentx_result(
+            report, workload, WorkloadResult(0.0, 60.0, result, WorkloadStatus.COMPLETED)
+        )
+        html = _rendered(report)
+        assert html.index("AgentX sessions") < html.index("AgentX session latency")
+        assert "session duration p50" in html
+        assert "Session duration" in html
+
+    def test_leaves_out_sessions_for_a_trace_without_them(self, report, workload, tmp_path):
+        record = {
+            "metadata": {"conversation_id": "c", "x_correlation_id": "a", "credit_issued_ns": 0, "request_end_ns": 3e9}
+        }
+        (tmp_path / "profile_export.jsonl").write_text(json.dumps(record) + "\n")
+        result = AgentxResult(run_dir=tmp_path, artifact_dir=tmp_path, aggregate=AGGREGATE, scored=SCORED)
+        workload.has_sessions = False
+        report.start_test("t.py::a")
+        report_agentx.report_agentx_result(
+            report, workload, WorkloadResult(0.0, 60.0, result, WorkloadStatus.COMPLETED)
+        )
+        assert "AgentX sessions" not in _rendered(report)
 
     def test_a_failed_run_reports_its_output(self, report, workload):
         report.start_test("t.py::a")

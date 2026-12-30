@@ -15,7 +15,8 @@ import statistics
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
 import requests
@@ -95,6 +96,7 @@ def run_cancellable_command(
     stdin_data: str | None = None,
     text: bool = True,
     env: Mapping[str, str] | None = None,
+    keep_terminal: bool = False,
 ) -> CommandResult:
     """
     Run a command via Popen; return when the process exits, *timeout* is reached,
@@ -108,6 +110,8 @@ def run_cancellable_command(
         stdin_data: Optional string written to stdin.
         text: Decode stdout/stderr as text.
         env: Environment for the child; the caller's when None.
+        keep_terminal: Run the child in its own process group of the caller's session instead of a new
+            session, so it keeps the caller's controlling terminal (sudo credentials cached there, /dev/tty).
 
     Returns:
         CommandResult; returncode -1 for timeout, cancel, or internal errors.
@@ -154,7 +158,8 @@ def run_cancellable_command(
             stderr=subprocess.PIPE,
             text=text,
             env=env,
-            start_new_session=True,
+            start_new_session=not keep_terminal,
+            process_group=0 if keep_terminal else None,
         )
     except FileNotFoundError:
         return CommandResult(
@@ -189,6 +194,15 @@ def run_cancellable_command(
             continue
         except Exception as e:
             return CommandResult(returncode=-1, stdout="", stderr=str(e))
+
+
+def parallel_map[T, R](fn: Callable[[T], R], items: Iterable[T], max_workers: int) -> list[R]:
+    """*fn* of each item, in order, on *max_workers* threads; an error or Ctrl-C cancels the calls not yet started."""
+    pool = ThreadPoolExecutor(max_workers=max_workers)
+    try:
+        return list(pool.map(fn, items))
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def poll_until(
@@ -273,6 +287,18 @@ def check_tcp_connectivity(
             sock.close()
     except OSError:
         return False
+
+
+def local_port_in_use(port: int, host: str = "0.0.0.0") -> bool:
+    """True when a TCP port on this machine is already taken, so a server could not bind it."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        # Lets a port held only by TIME_WAIT connections count as free.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((host, port))
+        except OSError:
+            return True
+    return False
 
 
 def wait_for_tcp_connectivity(host: str, port: int, timeout: float = 30) -> bool:

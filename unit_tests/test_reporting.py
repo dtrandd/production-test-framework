@@ -4,6 +4,7 @@
 """Unit tests for the run report: grouping, failures, the header and the logo."""
 
 import logging
+import platform
 from importlib import resources
 
 import pytest
@@ -21,6 +22,7 @@ from production_test_framework.reporting.environment import (
     command_output,
     display_path,
     git_rows,
+    gpu_rows,
     pool_summary,
     profile_host,
     profile_rows,
@@ -393,10 +395,18 @@ class TestRunnerRows:
 class TestGitRows:
     """The checkout under test, and never an exception."""
 
-    def test_a_directory_that_is_not_a_checkout_says_so(self, tmp_path):
+    def test_a_directory_that_is_not_a_checkout_says_so(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("CODE_VERSION", raising=False)
+        monkeypatch.delenv("CI_COMMIT_SHORT_SHA", raising=False)
         ((label, value),) = git_rows(tmp_path)
         assert label == "code under test"
-        assert "not collected" in value
+        assert "not collected" in value and "CODE_VERSION" in value
+
+    @pytest.mark.parametrize("name", ["CODE_VERSION", "CI_COMMIT_SHORT_SHA"])
+    def test_a_copy_takes_the_version_from_the_environment(self, tmp_path, monkeypatch, name):
+        monkeypatch.delenv("CODE_VERSION", raising=False)
+        monkeypatch.setenv(name, "3778e05b")
+        assert git_rows(tmp_path) == [["code under test", f"3778e05b (from {name}; not a git checkout)"]]
 
 
 class TestProfileRows:
@@ -716,6 +726,21 @@ class TestDisplayPath:
     def test_repo_relative_when_run_from_outside_the_checkout(self, checkout, monkeypatch, tmp_path):
         monkeypatch.chdir(tmp_path)
         assert display_path(checkout / "suite" / "build") == "repo/suite/build"
+
+
+class TestGpuRows:
+    def test_an_nvidia_host_without_amd_smi(self, tmp_path, monkeypatch):
+        smi = tmp_path / "nvidia-smi"
+        smi.write_text(
+            '#!/bin/sh\n[ "$1" = --version ] && echo "NVIDIA-SMI version  : 620.70.06" '
+            '|| echo "0, NVIDIA RTX PRO 2000, 16384 MiB"\n'
+        )
+        smi.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+        monkeypatch.delenv("GPU_INFO_HOST", raising=False)
+        rows = dict(gpu_rows("localhost"))
+        assert rows[f"nvidia-smi version (this host {platform.node()})"] == "620.70.06"
+        assert "GPU driver" not in rows
 
 
 class TestAmdRows:
