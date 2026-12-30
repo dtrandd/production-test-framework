@@ -15,6 +15,9 @@ stream each response and report its first token to LoadGen, for TTFT and TPOT.
 
 Each sample's times, in seconds from the SUT's start, go to sample_times.json: when LoadGen
 issued it, when it was sent, its first token (streamed scenarios only) and when it finished.
+
+An accuracy dataset can ask a question several times. Where it has the prompts' text, the question of
+each sample, as a number the repeats share, goes to sample_questions.json.
 """
 
 import argparse
@@ -24,6 +27,7 @@ import json
 import re
 import threading
 import time
+from collections.abc import Iterable
 from pathlib import Path
 
 import aiohttp
@@ -69,6 +73,9 @@ CHAT_MESSAGES = {
     "deepseek-r1": deepseek_r1_messages,
     "gpt-oss-120b": gpt_oss_120b_messages,
 }
+
+#: The letter of a multiple choice option, such as "(A) ", which a repeat may give to another option.
+OPTION_LETTER = re.compile(r"^\s*\(?[A-Z][).:]\s*")
 
 #: Kept in sut_stats.json, for the test to report why requests failed.
 MAX_RECORDED_ERRORS = 10
@@ -220,6 +227,29 @@ def read_dataset(path: str) -> pd.DataFrame:
     return pd.read_pickle(path)
 
 
+def question_text(prompt: str) -> str:
+    """*prompt* as every repeat of its question has it: its lines sorted, without option letters."""
+    return "\n".join(sorted(OPTION_LETTER.sub("", line).strip() for line in prompt.splitlines()))
+
+
+def question_ids(datasets: Iterable[str], prompts: Iterable[str]) -> list[int]:
+    """Each sample's question, numbered as first met; samples of one dataset asking the same share it."""
+    numbers: dict[tuple[str, str], int] = {}
+    return [
+        numbers.setdefault((dataset, question_text(prompt)), len(numbers))
+        for dataset, prompt in zip(datasets, prompts, strict=True)
+    ]
+
+
+def write_questions(args: argparse.Namespace, path: Path) -> None:
+    """Write :func:`question_ids` of an accuracy run's dataset to *path*, where it has the prompts' text."""
+    if args.mode != "accuracy":
+        return
+    dataset = read_dataset(args.dataset_path)
+    if {"dataset", "text_input"} <= set(dataset.columns):
+        path.write_text(json.dumps(question_ids(dataset["dataset"], dataset["text_input"])) + "\n", encoding="utf-8")
+
+
 def read_prompts(args: argparse.Namespace) -> list:
     dataset = read_dataset(args.dataset_path).reset_index(drop=True)
     if args.chat_messages:
@@ -240,6 +270,7 @@ def main() -> None:
 
     output = Path(args.output_log_dir)
     output.mkdir(parents=True, exist_ok=True)
+    write_questions(args, output / "sample_questions.json")
     log_settings = lg.LogSettings()
     log_settings.log_output.outdir = str(output)
     log_settings.log_output.copy_summary_to_stdout = True

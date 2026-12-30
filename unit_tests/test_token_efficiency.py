@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
 # Copyright (c) 2026 Delos Data, Inc.
 import json
+from unittest.mock import MagicMock
 
 import pytest
 
 from production_test_framework.agentx.power import GpuReading, GpuSample, PowerSummary
+from production_test_framework.agentx.run_power import gpu_energy_joules
 from production_test_framework.reporting.token_efficiency import (
     MEASURES,
+    NO_QUESTIONS_NOTE,
+    report_token_efficiency,
     run_efficiency,
     token_efficiency_rows,
     token_efficiency_tips,
@@ -15,7 +19,6 @@ from production_test_framework.token_efficiency import (
     ALL_GROUPS,
     Answer,
     TokenEfficiency,
-    gpu_energy_joules,
     read_graded_answers,
     token_efficiency,
 )
@@ -54,7 +57,7 @@ class TestTokenEfficiency:
         assert aime.seconds_per_correct == 80.0
         assert total.gpu_wh_per_correct == 2 / 3
         assert gpqa.server_wh_per_correct == 0.4
-        assert total.correct_per_gpu_wh == 1.5
+        assert total.productive_per_gpu_wh == 1.5
 
     def test_one_group_gives_only_the_total(self):
         rows = token_efficiency([Answer(0, "gpqa", True, 10)])
@@ -84,7 +87,7 @@ class TestTokenEfficiency:
         row = TokenEfficiency("x", answers=2, correct=0, tokens=10, correct_tokens=0, seconds=5.0, gpu_joules=9.0)
         assert row.accuracy == 0
         assert (row.tokens_per_correct, row.seconds_per_correct, row.gpu_wh_per_correct) == (None, None, None)
-        assert row.correct_per_gpu_wh == 0
+        assert row.productive_per_gpu_wh == 0
 
 
 class TestGpuEnergy:
@@ -146,13 +149,14 @@ class TestRunEfficiency:
         assert by_name["output tokens, mean of a wrong answer"] == ["tokens", "300", "-", "300"]
         assert by_name["share of output tokens on wrong answers"] == ["%", "75.0", "0.0", "60.0"]
 
-    def test_intelligence_per_watt_rows_are_scaled(self):
+    def test_productivity_per_watt_rows(self):
         power = PowerSummary(timeline=[_sample(0.0, 200.0), _sample(100.0, 200.0)], server_avg_w=500.0)
-        by_name = {row[0]: row[2:] for row in token_efficiency_rows(run_efficiency(ANSWERS, power))}
+        by_name = {row[0]: row[1:] for row in token_efficiency_rows(run_efficiency(ANSWERS, power))}
         assert by_name["GPU power, mean of the run"][-1] == "200"
-        assert by_name["intelligence per watt, GPU (IPW)"][-1] == "3.750"
-        assert by_name["intelligence per joule, GPU (IPJ)"][-1] == "0.540"
-        assert by_name["intelligence per watt, server"][-1] == "1.500"
+        assert by_name["productivity per watt, GPU"] == ["questions/h/W", "0.225", "1.800", "0.540"]
+        assert by_name["productivity per watt, server"][-1] == "0.216"
+        assert by_name["correct answers' tokens per watt, GPU"] == ["tok/s/W", "0.006", "0.025", "0.010"]
+        assert not any("intelligence" in name for name in by_name)
 
 
 class TestTips:
@@ -169,7 +173,7 @@ class TestTips:
 
     def test_every_derived_value_shown_has_a_tip(self):
         rows = run_efficiency(ANSWERS, self.POWER)
-        counted = {"answers", "correct answers"}
+        counted = {"answers", "correct answers", "questions"}
         for values, tips in zip(token_efficiency_rows(rows), token_efficiency_tips(rows), strict=True):
             for value, tip in zip(values[2:], tips[2:], strict=True):
                 assert bool(tip) == (value != "-" and values[0] not in counted), (values[0], value, tip)
@@ -181,9 +185,9 @@ class TestTips:
             "300 output tokens on wrong answers ÷ 1 wrong answer"
         )
         assert tips["run time / correct answer"][-1] == "100.0 s of the run ÷ 3 correct answers"
-        assert tips["intelligence per watt, GPU (IPW)"][-1] == "0.750 accuracy ÷ 0.200 kW mean GPU power of the run"
-        assert tips["intelligence per joule, GPU (IPJ)"][-1] == (
-            "0.750 accuracy ÷ 1.3889 Wh GPU energy per answer (5.6 Wh ÷ 4 answers)"
+        assert tips["productivity per watt, GPU"][-1] == "3 questions ÷ 5.6 Wh GPU energy"
+        assert tips["correct answers' tokens per watt, GPU"][-1] == (
+            "200 output tokens on correct answers ÷ 20 kJ GPU energy"
         )
 
     def test_a_group_tip_names_its_share_of_the_run(self):
@@ -197,22 +201,68 @@ class TestTips:
         assert tips["output tokens, mean of a wrong answer"][3] == ""
 
 
-class TestIntelligencePerWatt:
-    def test_ipw_divides_accuracy_by_the_run_mean_power(self):
-        aime, gpqa, total = token_efficiency(ANSWERS, seconds=100.0, gpu_joules=20000.0, server_joules=50000.0)
-        assert (total.gpu_watts, total.server_watts) == (200.0, 500.0)
-        assert (aime.gpu_watts, gpqa.gpu_watts) == (200.0, 200.0)
-        assert total.gpu_ipw == 0.75 / 200
-        assert aime.gpu_ipw == 0.5 / 200
-        assert total.server_ipw == 0.75 / 500
+class TestProductivityPerWatt:
+    def test_only_correct_answers_count_over_all_of_the_energy(self):
+        aime, gpqa, total = token_efficiency(ANSWERS, seconds=100.0, gpu_joules=7200.0, server_joules=14400.0)
+        assert (total.productive_per_gpu_wh, total.productive_per_server_wh) == (1.5, 0.75)
+        assert aime.productive_per_gpu_wh == 1 / 1.6
+        assert total.correct_tokens_per_gpu_joule == 200 / 7200
+        assert gpqa.correct_tokens_per_server_joule == 100 / 2880
 
-    def test_ipj_divides_accuracy_by_the_energy_per_answer(self):
-        aime, gpqa, total = token_efficiency(ANSWERS, seconds=100.0, gpu_joules=20000.0, server_joules=50000.0)
-        assert total.gpu_ipj == 0.75 / 5000
-        assert aime.gpu_ipj == 0.5 / 8000
-        assert gpqa.gpu_ipj == 1.0 / 2000
-        assert total.server_ipj == 0.75 / 12500
+    def test_a_wrong_answer_lowers_it(self):
+        right = token_efficiency([Answer(0, "a", True, 10)], gpu_joules=100.0)[-1]
+        mixed = token_efficiency([Answer(0, "a", True, 10), Answer(1, "a", False, 10)], gpu_joules=200.0)[-1]
+        assert mixed.productive_per_gpu_wh == right.productive_per_gpu_wh / 2
+
+    def test_no_correct_answer_is_zero(self):
+        [total] = token_efficiency([Answer(0, "a", False, 10)], gpu_joules=100.0)
+        assert (total.productive_per_gpu_wh, total.correct_tokens_per_gpu_joule) == (0, 0)
 
     def test_without_power_there_is_none(self):
-        [total] = token_efficiency([Answer(0, "gpqa", True, 10)], seconds=10.0)
-        assert (total.gpu_ipw, total.gpu_ipj, total.server_ipw, total.server_ipj) == (None, None, None, None)
+        [total] = token_efficiency([Answer(0, "a", True, 10)], seconds=10.0)
+        assert (total.productive_per_gpu_wh, total.correct_tokens_per_server_joule) == (None, None)
+
+
+class TestMinCorrectPct:
+    # Question 1 right in 4 of 4 repeats, question 2 in 3 of 4, question 3 in 1 of 4
+    ANSWERS = [
+        Answer(10 * question + repeat, "aime25", repeat < right, 10, question=question)
+        for question, right in ((1, 4), (2, 3), (3, 1))
+        for repeat in range(4)
+    ]
+
+    @pytest.mark.parametrize(("pct", "counted"), [(100, 3), (90, 3), (75, 4), (60, 5), (50, 5)])
+    def test_wrong_questions_may_make_up_the_rest_of_the_count(self, pct, counted):
+        wrong = [Answer(100 + question, "aime25", False, 10, question=question) for question in (4, 5)]
+        [total] = token_efficiency([*self.ANSWERS, *wrong], gpu_joules=3600.0, min_correct_pct=pct)
+        assert (total.questions, total.correct_questions, total.counted_questions) == (5, 3, counted)
+        assert total.productive_per_gpu_wh == counted
+        assert total.correct_tokens_per_gpu_joule == 80 / 3600
+
+    def test_a_wrong_repeat_does_not_drop_a_question(self):
+        [total] = token_efficiency(self.ANSWERS)
+        assert (total.correct, total.correct_questions, total.counted_questions) == (8, 3, 3)
+
+    def test_a_question_wrong_in_every_repeat_is_not_counted(self):
+        answers = [Answer(i, "a", False, 1, question=1) for i in range(8)]
+        for pct in (100, 1):
+            assert token_efficiency(answers, min_correct_pct=pct)[-1].counted_questions == 0
+
+    def test_groups_keep_their_questions_apart(self):
+        answers = [Answer(0, "a", True, 1, question=1), Answer(1, "b", False, 1, question=1)]
+        total = token_efficiency(answers)[-1]
+        assert (total.questions, total.correct_questions) == (2, 1)
+
+    @pytest.mark.parametrize("pct", [0, -1, 101, "80", True, None])
+    def test_only_a_percentage_is_taken(self, pct):
+        with pytest.raises(ValueError, match="min_correct_pct"):
+            token_efficiency(self.ANSWERS, min_correct_pct=pct)
+
+    def test_the_report_names_the_percentage_and_says_when_repeats_are_unknown(self):
+        reporter = MagicMock()
+        report_token_efficiency(reporter, self.ANSWERS, None, 75)
+        notes = [call.args[0] for call in reporter.note.call_args_list]
+        assert any("at least 75% of the questions counted" in note for note in notes)
+        assert NO_QUESTIONS_NOTE not in notes
+        report_token_efficiency(reporter, ANSWERS, None)
+        assert reporter.note.call_args.args[0] == NO_QUESTIONS_NOTE

@@ -53,6 +53,9 @@ SUT_TIMING_NOTE = (
 )
 
 
+GRADING_NOTE = "Power and energy stop when LoadGen is done: grading the answers is left out."
+
+
 def _cell(value: Any, unit: str = "") -> str:
     """LoadGen's nanosecond latencies in milliseconds, anything else as :func:`format_cell` shows it."""
     return format_cell(convert_time(value, "ns") if unit == "ms" else value, unit)
@@ -90,6 +93,16 @@ def report_mlperf_configuration(reporter, workload: MlperfWorkload, extra_rows: 
             ["dataset", display_path(workload.dataset_path)],
             ["generation", ", ".join(f"{key}={value}" for key, value in workload.generation.items())],
             ["user.conf", "; ".join(workload.user_conf_lines) or "none -- mlperf.conf only"],
+            *(
+                [
+                    [
+                        "productivity counts",
+                        f"questions, at least {workload.min_correct_pct:g}% of them answered correctly",
+                    ]
+                ]
+                if workload.mode == "accuracy" and benchmark.graded_answers
+                else []
+            ),
             *extra_rows,
         ],
         title="MLPerf harness",
@@ -149,8 +162,12 @@ def report_mlperf_result(
         case MlperfResult() as mlperf:
             reporter.note(f"MLPerf artifacts: {display_path(mlperf.run_dir)}")
             _report_tables(reporter, workload, mlperf, check_accuracy)
+            if power:
+                power = power.until(mlperf.inference_ended)
             report_power(reporter, power)
-            report_token_efficiency(reporter, mlperf.answers, power)
+            if power and mlperf.mode == "accuracy":
+                reporter.note(GRADING_NOTE)
+            report_token_efficiency(reporter, mlperf.answers, power, workload.min_correct_pct)
             reporter.output(mlperf.summary, title="LoadGen summary (mlperf_log_summary.txt)")
         case str() as text:
             reporter.output(text, title=f"Workload output -- MLPerf ({result.status.value})")

@@ -20,6 +20,7 @@ import json
 import re
 import statistics
 import subprocess
+import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -28,7 +29,12 @@ from typing import Any, ClassVar
 import requests
 
 from production_test_framework.ssh import CommandResult
-from production_test_framework.token_efficiency import Answer, read_graded_answers
+from production_test_framework.token_efficiency import (
+    DEFAULT_MIN_CORRECT_PCT,
+    Answer,
+    check_min_correct_pct,
+    read_graded_answers,
+)
 from production_test_framework.workload.harness import HarnessInstallError, HarnessWorkload, VenvHarness, tail
 from production_test_framework.workload.inferencex_workload import benchmark_option_argv
 
@@ -50,6 +56,7 @@ __all__ = [
     "SampleTime",
     "parse_detail_log",
     "parse_scores",
+    "read_sample_questions",
     "read_sample_times",
     "sut_timing",
 ]
@@ -322,6 +329,7 @@ SUMMARY_LOG = "mlperf_log_summary.txt"
 ACCURACY_LOG = "mlperf_log_accuracy.json"
 SUT_STATS = "sut_stats.json"
 SAMPLE_TIMES = "sample_times.json"
+SAMPLE_QUESTIONS = "sample_questions.json"
 
 EVALUATION_TIMEOUT = 3 * 3600.0
 DOWNLOAD_CHUNK = 1 << 20
@@ -482,6 +490,14 @@ def read_sample_times(path: Path) -> dict[int, SampleTime]:
     return {time.index: time for time in times}
 
 
+def read_sample_questions(path: Path) -> dict[int, int]:
+    """Each sample's question in mlperf_sut_openai.py's sample_questions.json, by dataset index; {} when unreadable."""
+    try:
+        return {index: int(question) for index, question in enumerate(json.loads(path.read_text(encoding="utf-8")))}
+    except OSError, ValueError, TypeError:
+        return {}
+
+
 def sut_timing(times: Iterable[SampleTime]) -> dict[str, float]:
     """
     LoadGen's throughput and latency results, under its detail log keys, from the SUT's own sample
@@ -510,7 +526,8 @@ class MlperfResult:
     """
     One MLPerf run: LoadGen's detail log entries (:attr:`detail`) and summary, the SUT's request
     counts, and in accuracy mode the evaluation's scores, whose failure to compute is recorded here,
-    and each answer's grade where the evaluation gives them.
+    and each answer's grade where the evaluation gives them. *inference_ended* is when LoadGen was done,
+    before the evaluation, on :func:`time.monotonic`'s clock.
     """
 
     run_dir: Path
@@ -522,6 +539,7 @@ class MlperfResult:
     accuracy_error: str = ""
     answers: list[Answer] = field(default_factory=list)
     sample_times: dict[int, SampleTime] = field(default_factory=dict)
+    inference_ended: float | None = None
 
     @property
     def requests(self) -> int:
@@ -558,7 +576,8 @@ class MlperfWorkload(HarnessWorkload):
     rules as AgentX's aiperf_options; without a request_timeout, a request may take as long as the
     run's *timeout*, since Offline sends more requests than the server runs at once.
     *loadgen_settings* go into the run's user.conf as ``<benchmark>.<scenario>.<key> = <value>``,
-    over the mlperf.conf LoadGen has built in.
+    over the mlperf.conf LoadGen has built in. *min_correct_pct* is the percentage of the questions
+    an accuracy run's productivity per watt counts that must be answered correctly.
     """
 
     workload_name = "MLPerf"
@@ -577,8 +596,10 @@ class MlperfWorkload(HarnessWorkload):
         sut_options: Mapping[str, Any] | None = None,
         loadgen_settings: Mapping[str, Any] | None = None,
         timeout: float = 7200.0,
+        min_correct_pct: float = DEFAULT_MIN_CORRECT_PCT,
     ):
         super().__init__(harness=harness, run_dir=run_dir, timeout=timeout)
+        self._min_correct_pct = check_min_correct_pct(min_correct_pct)
         self._benchmark = benchmark
         self._api_server = api_server
         self._model = model
@@ -615,6 +636,10 @@ class MlperfWorkload(HarnessWorkload):
     @property
     def dataset_path(self) -> Path:
         return self._harness.dataset_path(self._benchmark.dataset_for(self._mode))
+
+    @property
+    def min_correct_pct(self) -> float:
+        return self._min_correct_pct
 
     @property
     def sut_options(self) -> dict[str, Any]:
@@ -654,6 +679,7 @@ class MlperfWorkload(HarnessWorkload):
         ])  # fmt: skip
 
     def parse_output(self, result: CommandResult) -> MlperfResult:
+        inference_ended = time.monotonic()
         self._save_log(result)
         try:
             detail = parse_detail_log(self._run_dir / DETAIL_LOG)
@@ -668,13 +694,19 @@ class MlperfWorkload(HarnessWorkload):
             summary=summary_path.read_text(encoding="utf-8") if summary_path.is_file() else "",
             sut_stats=sut_stats,
             sample_times=read_sample_times(self._run_dir / SAMPLE_TIMES),
+            inference_ended=inference_ended,
         )
         if self._mode == "accuracy":
             outcome.accuracy, outcome.accuracy_error = self._evaluate(sut_stats.get("samples"))
             if self._benchmark.graded_answers:
                 times = outcome.sample_times
+                questions = read_sample_questions(self._run_dir / SAMPLE_QUESTIONS)
                 outcome.answers = [
-                    replace(answer, seconds=times[answer.sample].seconds) if answer.sample in times else answer
+                    replace(
+                        answer,
+                        seconds=times[answer.sample].seconds if answer.sample in times else None,
+                        question=questions.get(answer.sample),
+                    )
                     for answer in read_graded_answers(self._run_dir / self._benchmark.graded_answers)
                 ]
         return outcome

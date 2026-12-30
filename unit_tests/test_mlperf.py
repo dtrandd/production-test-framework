@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import requests
 
-from production_test_framework.agentx.power import PowerSummary
+from production_test_framework.agentx.power import GpuReading, GpuSample, PowerSummary
 from production_test_framework.reporting import mlperf as report_mlperf
 from production_test_framework.reporting.formatting import ReportFormat
 from production_test_framework.reporting.report import Reporter
@@ -31,6 +31,7 @@ from production_test_framework.workload.mlperf_workload import (
     SampleTime,
     parse_detail_log,
     parse_scores,
+    read_sample_questions,
     read_sample_times,
     sut_timing,
     tokens_per_sample,
@@ -79,7 +80,7 @@ def harness(tmp_path):
     return MlperfHarness(root=tmp_path / "home")
 
 
-def _workload(harness, tmp_path, benchmark="llama3.1-8b", model=None, mode="performance"):
+def _workload(harness, tmp_path, benchmark="llama3.1-8b", model=None, mode="performance", **kwargs):
     return MlperfWorkload(
         harness=harness,
         benchmark=BENCHMARKS[benchmark],
@@ -90,6 +91,7 @@ def _workload(harness, tmp_path, benchmark="llama3.1-8b", model=None, mode="perf
         run_dir=tmp_path / "run",
         sut_options={"max_concurrency": 256},
         loadgen_settings={"target_qps": 15},
+        **kwargs,
     )
 
 
@@ -361,9 +363,24 @@ class TestSampleTimes:
         ]
         (workload.run_dir / "accuracy.json").write_text(json.dumps({"detailed_results": details}))
         _write_sample_times(workload.run_dir / "sample_times.json", [[0, 0.0, 0.0, None, 12.5, 10, False]])
+        (workload.run_dir / "sample_questions.json").write_text("[4, 4]")
         with patch.object(workload, "_evaluate", return_value=({"exact_match": 50.0}, "")):
             result = workload.parse_output(CommandResult(0, "", ""))
-        assert result.answers == [Answer(0, "aime25", True, 10, 12.5), Answer(1, "aime25", False, 20)]
+        assert result.answers == [
+            Answer(0, "aime25", True, 10, 12.5, question=4),
+            Answer(1, "aime25", False, 20, question=4),
+        ]
+
+    def test_min_correct_pct_defaults_to_every_repeat_and_is_checked(self, harness, tmp_path):
+        assert _workload(harness, tmp_path).min_correct_pct == 100
+        with pytest.raises(ValueError, match="min_correct_pct"):
+            _workload(harness, tmp_path, min_correct_pct=0)
+
+    @pytest.mark.parametrize("content", ["not json", "3", '["a"]'])
+    def test_unreadable_questions(self, tmp_path, content):
+        path = tmp_path / "sample_questions.json"
+        path.write_text(content)
+        assert read_sample_questions(path) == {}
 
 
 class TestMlperfParsing:
@@ -451,6 +468,21 @@ class TestReportMlperf:
         assert "Request failed: sample 7: Server disconnected" in html
         assert "Measured power" in html
         assert "summary text" in html
+
+    def test_power_leaves_out_the_grading(self, report, workload, tmp_path):
+        timeline = [GpuSample(s, (GpuReading(0, w),)) for s, w in ((0.0, 360.0), (10.0, 360.0), (500.0, 7.0))]
+        result = MlperfResult(tmp_path, "accuracy", {}, "", {"requests": 1}, inference_ended=1020.0)
+        report.start_test("t.py::a")
+        report_mlperf.report_mlperf_result(
+            report,
+            workload,
+            WorkloadResult(0.0, 60.0, result, WorkloadStatus.COMPLETED),
+            PowerSummary(timeline=timeline, started=1000.0),
+            False,
+        )
+        html = _rendered(report)
+        assert "total GPU energy of the run" in html and report_mlperf.GRADING_NOTE in html
+        assert ">10.0<" in html, "the window ends with inference"
 
     def test_an_accuracy_run_shows_sut_timing_and_marks_what_was_not_timed(self, report, workload, tmp_path):
         times = {
@@ -581,6 +613,12 @@ class TestSutQueries:
         with patch.object(sut, "respond", lambda callback, *rest, **kw: calls.append((callback, *rest, kw))):
             asyncio.run(run())
         return openai_sut, calls
+
+    def test_repeats_share_a_question_whatever_the_order_of_their_options(self, sut):
+        first = "Which one?\n\n(A) 10 eV\n(B) 20 eV\n\nAnswer 'A' or 'B'."
+        shuffled = "Which one?\n\n(A) 20 eV\n(B) 10 eV\n\nAnswer 'A' or 'B'."
+        other = "Which one?\n\n(A) 20 eV\n(B) 30 eV\n\nAnswer 'A' or 'B'."
+        assert sut.question_ids(["g", "g", "g", "h"], [first, shuffled, other, first]) == [0, 0, 1, 2]
 
     def test_output_token_ids_prefers_token_ids_then_logprobs(self, sut):
         assert sut.output_token_ids({"token_ids": [5, 6]}) == [5, 6]

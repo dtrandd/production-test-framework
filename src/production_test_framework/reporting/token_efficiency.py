@@ -1,20 +1,21 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
 # Copyright (c) 2026 Delos Data, Inc.
 """
-Report what each correct answer of a graded run cost in output tokens, time and energy, and its
-intelligence per watt and per joule.
+Report what each correct answer of a graded run cost in output tokens, time and energy, and the
+productivity per watt of its correct answers.
 """
 
 from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
 from ..agentx.power import PowerSummary
+from ..agentx.run_power import run_power
 from ..token_efficiency import (
     ALL_GROUPS,
+    DEFAULT_MIN_CORRECT_PCT,
     JOULES_PER_WH,
     Answer,
     TokenEfficiency,
-    gpu_energy_joules,
     token_efficiency,
 )
 from .formatting import format_number
@@ -81,18 +82,19 @@ def _time_tip(statistic: str, row: TokenEfficiency) -> str:
     )
 
 
-def _ipw_tip(watts: float | None, source: str, row: TokenEfficiency) -> str:
-    if row.accuracy is None or not watts:
+def _answers_per_watt_tip(joules: float | None, source: str, row: TokenEfficiency) -> str:
+    if not joules:
         return ""
-    return f"{row.accuracy:.3f} accuracy ÷ {watts / 1000:.3f} kW mean {source} power of the run"
+    counted = _count(row.counted_questions, "question")
+    return f"{counted} ÷ {joules / JOULES_PER_WH:,.1f} Wh {source} energy{_run_share(row)}"
 
 
-def _ipj_tip(wh_per_answer: float | None, joules: float | None, source: str, row: TokenEfficiency) -> str:
-    if row.accuracy is None or not wh_per_answer or joules is None:
+def _tokens_per_watt_tip(joules: float | None, source: str, row: TokenEfficiency) -> str:
+    if not joules:
         return ""
     return (
-        f"{row.accuracy:.3f} accuracy ÷ {wh_per_answer:.4f} Wh {source} energy per answer "
-        f"({joules / JOULES_PER_WH:,.1f} Wh{_run_share(row)} ÷ {_count(row.answers, 'answer')})"
+        f"{_count(row.correct_tokens)} output tokens on correct answers ÷ "
+        f"{joules / 1000:,.0f} kJ {source} energy{_run_share(row)}"
     )
 
 
@@ -200,37 +202,57 @@ MEASURES: tuple[Measure, ...] = (
         ".0f",
         lambda row: _power_tip(row.server_joules, "server", row),
     ),
+    Measure("questions", "", lambda row: row.questions, 1, "d"),
     Measure(
-        "intelligence per watt, GPU (IPW)",
-        "accuracy/kW",
-        lambda row: row.gpu_ipw,
-        1e3,
-        ".3f",
-        lambda row: _ipw_tip(row.gpu_watts, "GPU", row),
+        "questions answered correctly",
+        "",
+        lambda row: row.correct_questions,
+        1,
+        "d",
+        lambda row: f"of {_count(row.questions, 'question')}, those with at least one correct repeat",
     ),
     Measure(
-        "intelligence per joule, GPU (IPJ)",
-        "accuracy/Wh",
-        lambda row: row.gpu_ipj,
-        JOULES_PER_WH,
-        ".3f",
-        lambda row: _ipj_tip(row.gpu_wh_per_answer, row.gpu_joules, "GPU", row),
+        "questions counted as productive",
+        "",
+        lambda row: row.counted_questions,
+        1,
+        "d",
+        lambda row: (
+            f"the most of {_count(row.questions, 'question')} with at least {row.min_correct_pct:g}% answered "
+            f"correctly, given {_count(row.correct_questions)} correct"
+        ),
     ),
     Measure(
-        "intelligence per watt, server",
-        "accuracy/kW",
-        lambda row: row.server_ipw,
-        1e3,
+        "productivity per watt, GPU",
+        "questions/h/W",
+        lambda row: row.productive_per_gpu_wh,
+        1,
         ".3f",
-        lambda row: _ipw_tip(row.server_watts, "server", row),
+        lambda row: _answers_per_watt_tip(row.gpu_joules, "GPU", row),
     ),
     Measure(
-        "intelligence per joule, server",
-        "accuracy/Wh",
-        lambda row: row.server_ipj,
-        JOULES_PER_WH,
+        "correct answers' tokens per watt, GPU",
+        "tok/s/W",
+        lambda row: row.correct_tokens_per_gpu_joule,
+        1,
         ".3f",
-        lambda row: _ipj_tip(row.server_wh_per_answer, row.server_joules, "server", row),
+        lambda row: _tokens_per_watt_tip(row.gpu_joules, "GPU", row),
+    ),
+    Measure(
+        "productivity per watt, server",
+        "questions/h/W",
+        lambda row: row.productive_per_server_wh,
+        1,
+        ".3f",
+        lambda row: _answers_per_watt_tip(row.server_joules, "server", row),
+    ),
+    Measure(
+        "correct answers' tokens per watt, server",
+        "tok/s/W",
+        lambda row: row.correct_tokens_per_server_joule,
+        1,
+        ".3f",
+        lambda row: _tokens_per_watt_tip(row.server_joules, "server", row),
     ),
 )
 
@@ -238,30 +260,37 @@ CAPTION = (
     "Per correct answer: every output token, second of the run and watt-hour a group used, wrong "
     "answers' included, divided by its correct answers. Answers are batched, so a group's share of the "
     "run's time and energy is its share of the output tokens; the run's time and energy cover the power "
-    "sampling window, from the workload's start to the poll that saw it finish. Time to a correct answer "
+    "sampling window, from the workload's start to the end of inference, grading left out. Time to a correct answer "
     "is each correct answer's own, from LoadGen issuing its question to the answer, queueing behind "
     "other questions included."
 )
 
-IPW_CAPTION = (
-    "Intelligence per watt is accuracy divided by the run's mean power in kW, and intelligence per joule "
-    'accuracy divided by the energy per answer in Wh (Saad-Falcon et al., "Intelligence per Watt", '
-    "arXiv:2511.07885). The run's mean power is shared by every dataset. Intelligence per watt leaves out "
-    "how long the run took, so compare serving setups by intelligence per joule. Hover over a value to see "
-    "how it was derived."
+PRODUCTIVITY_CAPTION = (
+    "Productivity per watt is questions per hour per watt (questions per Wh), over all of the energy used, "
+    "wrong answers' included. A question asked several times is answered correctly when any of its repeats "
+    "is, and at least {pct:g}% of the questions counted are answered correctly (min_correct_pct). Correct "
+    "answers' tokens per watt are their output tokens per second per watt (tokens per joule), whatever that "
+    "percentage. Hover over a value to see how it was derived."
+)
+
+NO_QUESTIONS_NOTE = (
+    "The run did not record which answers repeat a question, so each answer counts as a question of its own."
 )
 
 
-def run_efficiency(answers: Sequence[Answer], power: PowerSummary | None) -> list[TokenEfficiency]:
+def run_efficiency(
+    answers: Sequence[Answer], power: PowerSummary | None, min_correct_pct: float = DEFAULT_MIN_CORRECT_PCT
+) -> list[TokenEfficiency]:
     """*answers*' efficiency, with the time and energy *power* measured over its sampling window."""
-    timeline = power.timeline if power else []
-    seconds = timeline[-1].seconds - timeline[0].seconds if len(timeline) > 1 else None
-    server = power.server_avg_w if power else None
+    if power is None:
+        return token_efficiency(answers, min_correct_pct=min_correct_pct)
+    total = run_power(power)
     return token_efficiency(
         answers,
-        seconds=seconds,
-        gpu_joules=gpu_energy_joules(timeline),
-        server_joules=server * seconds if server is not None and seconds is not None else None,
+        seconds=total.seconds,
+        gpu_joules=total.gpu_joules,
+        server_joules=total.server_joules,
+        min_correct_pct=min_correct_pct,
     )
 
 
@@ -282,9 +311,11 @@ def token_efficiency_tips(rows: Sequence[TokenEfficiency]) -> list[list[str]]:
     ]
 
 
-def report_token_efficiency(reporter, answers: Sequence[Answer], power: PowerSummary | None) -> None:
+def report_token_efficiency(
+    reporter, answers: Sequence[Answer], power: PowerSummary | None, min_correct_pct: float = DEFAULT_MIN_CORRECT_PCT
+) -> None:
     """A table of each group's token efficiency, and every answer's, when the run graded its answers."""
-    rows = run_efficiency(answers, power)
+    rows = run_efficiency(answers, power, min_correct_pct)
     if not rows:
         return
     headers = ["measure", "unit", *(row.group for row in rows)]
@@ -296,4 +327,6 @@ def report_token_efficiency(reporter, answers: Sequence[Answer], power: PowerSum
         tips=token_efficiency_tips(rows),
     )
     reporter.note(CAPTION)
-    reporter.note(IPW_CAPTION)
+    reporter.note(PRODUCTIVITY_CAPTION.format(pct=min_correct_pct))
+    if any(answer.question is None for answer in answers):
+        reporter.note(NO_QUESTIONS_NOTE)
