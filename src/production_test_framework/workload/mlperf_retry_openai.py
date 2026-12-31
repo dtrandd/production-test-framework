@@ -9,6 +9,10 @@ The repeats LoadGen sent are a question's first tries. A question none of them a
 try at a time, taking its repeats' prompts in turn, and each answer is graded by the reference's own
 graders before the next. Questions are retried side by side, at most --max-concurrency.
 
+With --follow, it runs beside the accuracy run instead of after it: it grades the answers
+mlperf_sut_openai.py writes to that file as they finish, and asks a question again as soon as all of
+its repeats are wrong. Its requests come on top of the accuracy run's own.
+
 --boxed-choices is for models other than the reference one, whose multiple choice answers the
 reference reads wrong: the last \\boxed{letter} of an answer is its choice, in the accuracy run's
 answers too.
@@ -24,12 +28,12 @@ import os
 import re
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable, Coroutine
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import aiohttp
-from mlperf_sut_openai import OpenAiSut, output_token_ids, read_dataset, read_prompts
+from mlperf_sut_openai import OpenAiSut, output_token_ids, question_ids, read_dataset, read_prompts
 
 #: The fields of each row of retries.json's tries.
 TRY_COLUMNS = ["sample", "question", "issued", "finished", "tokens", "correct", "failed"]
@@ -39,6 +43,9 @@ BOXED_CHOICE = re.compile(r"\\boxed\{\s*(?:\\(?:text|textbf|mathrm|mathbf)\{\s*)
 #: Seconds a program may take to be graded, as in the reference.
 CODE_TIMEOUT = 80.0
 CODE_WORKERS = 32
+
+#: Seconds between looks for new answers of a run still going on.
+FOLLOW_INTERVAL = 0.5
 
 
 def parse_args() -> argparse.Namespace:
@@ -55,6 +62,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-retries", type=int, required=True)
     parser.add_argument("--time-limit", type=float, required=True, help="seconds after which no question is asked")
     parser.add_argument("--boxed-choices", action="store_true")
+    parser.add_argument("--follow", help="the accuracy run's --answers-log, to retry while that run goes on")
     parser.add_argument("--max-concurrency", type=int, default=256)
     parser.add_argument("--request-timeout", type=float, default=3600.0)
     return parser.parse_args()
@@ -104,6 +112,7 @@ class Grader:
         self.truths = truths
         self.boxed_choices = boxed_choices
         self.pool = None
+        self.code_slots = asyncio.Semaphore(CODE_WORKERS)
         if code:
             eval_accuracy.load_lcb_benchmark()
             self.pool = ProcessPoolExecutor(max_workers=CODE_WORKERS)
@@ -118,13 +127,14 @@ class Grader:
             return False
         if "livecodebench" not in dataset.lower():
             return bool(evaluator["evaluate"](answer, truth))
-        grading = asyncio.get_running_loop().run_in_executor(
-            self.pool, self.reference.evaluate_livecodebench_worker, (answer, truth)
-        )
-        try:
-            return bool((await asyncio.wait_for(grading, CODE_TIMEOUT))[1])
-        except Exception:  # noqa: BLE001 -- the reference counts a program it cannot grade as wrong
-            return False
+        async with self.code_slots:
+            grading = asyncio.get_running_loop().run_in_executor(
+                self.pool, self.reference.evaluate_livecodebench_worker, (answer, truth)
+            )
+            try:
+                return bool((await asyncio.wait_for(grading, CODE_TIMEOUT))[1])
+            except Exception:  # noqa: BLE001 -- the reference counts a program it cannot grade as wrong
+                return False
 
     def close(self) -> None:
         """End the graders, a program that never returns included."""
@@ -154,10 +164,50 @@ async def solve(
             return
 
 
+async def finished_answers(path: Path, count: int) -> AsyncIterator[tuple[int, list[int]]]:
+    """Each sample and its token ids in the answers log at *path*, as it is written, until *count* are read."""
+    while not path.exists():
+        await asyncio.sleep(FOLLOW_INTERVAL)
+    with path.open(encoding="utf-8") as log:
+        line = ""
+        while count:
+            line += log.readline()
+            if not line.endswith("\n"):
+                await asyncio.sleep(FOLLOW_INTERVAL)
+                continue
+            answer = json.loads(line)
+            yield answer["sample"], answer["tokens"]
+            line = ""
+            count -= 1
+
+
+async def follow(path: Path, questions: list[int], correct: Callable, retry: Callable, grades: dict[int, bool]) -> None:
+    """
+    Grade the answers in the log at *path* into *grades* as they come, and *retry* a question once all of
+    its samples, by their place in *questions*, are answered wrong.
+    """
+    samples: dict[int, list[int]] = {}
+    for sample, question in enumerate(questions):
+        samples.setdefault(question, []).append(sample)
+
+    async def grade(sample: int, tokens: list[int]) -> None:
+        grades[sample] = bool(tokens) and await correct(sample, tokens)
+        asked = samples[questions[sample]]
+        if all(grades.get(other) is False for other in asked):
+            await retry(questions[sample], asked)
+
+    async with asyncio.TaskGroup() as group:
+        async for sample, tokens in finished_answers(path, len(questions)):
+            group.create_task(grade(sample, tokens))
+
+
 async def retry_all(
-    sut: OpenAiSut, unsolved: dict[int, list[int]], args, decode, correct, seconds: float, tries
+    sut: OpenAiSut, work: Callable[[Callable], list[Coroutine]], args, decode: Callable, seconds: float
 ) -> bool:
-    """Retry every question of *unsolved* side by side; True when *seconds* ran out first."""
+    """
+    Run side by side what *work* returns, given the function that asks a sample again; True when
+    *seconds* ran out first.
+    """
     slots = asyncio.Semaphore(args.max_concurrency)
     timeout = aiohttp.ClientTimeout(total=args.request_timeout)
     connector = aiohttp.TCPConnector(limit=args.max_concurrency, keepalive_timeout=4)
@@ -172,10 +222,7 @@ async def retry_all(
                 raise RuntimeError("the server returned no token ids")
             return len(tokens), decode(tokens)
 
-        tasks = [
-            asyncio.create_task(solve(question, asked, args.max_retries - len(asked) + 1, ask, correct, tries))
-            for question, asked in unsolved.items()
-        ]
+        tasks = [asyncio.create_task(job) for job in work(ask)]
         if not tasks:
             return False
         done, pending = await asyncio.wait(tasks, timeout=max(0.0, seconds))
@@ -200,30 +247,45 @@ def main() -> None:
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     dataset = read_dataset(args.dataset_path).reset_index(drop=True)
     datasets, truths = list(dataset["dataset"]), list(dataset["ground_truth"])
-    answers = json.loads((run_dir / "accuracy.json").read_text(encoding="utf-8"))["detailed_results"]
-    questions = json.loads((run_dir / "sample_questions.json").read_text(encoding="utf-8"))
+    tries: list[list] = []
+    regraded: dict[int, bool] = {}
 
     def decode(tokens: list[int]) -> str:
         return tokenizer.decode(tokens, skip_special_tokens=False)
 
-    regraded = {}
-    if args.boxed_choices:
-        log = json.loads((run_dir / "mlperf_log_accuracy.json").read_text(encoding="utf-8"))
-        regraded = regraded_choices(answers, log, truths, decode)
-        answers = [
-            {**answer, "is_correct": regraded.get(answer["qsl_idx"], answer["is_correct"])} for answer in answers
-        ]
-
-    unsolved = unsolved_questions(answers, questions)
-    code = any("livecodebench" in datasets[asked[0]].lower() for asked in unsolved.values())
-    grader = Grader(datasets, truths, args.boxed_choices, code)
+    if args.follow:
+        questions = question_ids(datasets, dataset["text_input"])
+        to_grade = datasets
+    else:
+        answers = json.loads((run_dir / "accuracy.json").read_text(encoding="utf-8"))["detailed_results"]
+        questions = json.loads((run_dir / "sample_questions.json").read_text(encoding="utf-8"))
+        if args.boxed_choices:
+            log = json.loads((run_dir / "mlperf_log_accuracy.json").read_text(encoding="utf-8"))
+            regraded = regraded_choices(answers, log, truths, decode)
+            answers = [
+                {**answer, "is_correct": regraded.get(answer["qsl_idx"], answer["is_correct"])} for answer in answers
+            ]
+        unsolved = unsolved_questions(answers, questions)
+        to_grade = [datasets[asked[0]] for asked in unsolved.values()]
+    grader = Grader(datasets, truths, args.boxed_choices, any("livecodebench" in name.lower() for name in to_grade))
     sut = OpenAiSut(args, read_prompts(args))
-    tries: list[list] = []
+
+    def work(ask: Callable) -> list[Coroutine]:
+        def retry(question: int, asked: list[int]) -> Coroutine:
+            return solve(question, asked, args.max_retries - len(asked) + 1, ask, grader.correct, tries)
+
+        async def correct(sample: int, tokens: list[int]) -> bool:
+            return await grader.correct(sample, decode(tokens))
+
+        if args.follow:
+            return [follow(Path(args.follow), questions, correct, retry, regraded)]
+        return [retry(question, asked) for question, asked in unsolved.items()]
+
     started = time.monotonic()
     out_of_time = False
     try:
         left = args.time_limit - (started - launched)
-        out_of_time = asyncio.run(retry_all(sut, unsolved, args, decode, grader.correct, left, tries))
+        out_of_time = asyncio.run(retry_all(sut, work, args, decode, left))
     finally:
         result = {
             "started": started,

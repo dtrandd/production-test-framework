@@ -6,9 +6,11 @@ import array
 import asyncio
 import hashlib
 import importlib
+import io
 import json
 import subprocess
 import sys
+import threading
 import time
 from html import escape
 from unittest.mock import MagicMock, patch
@@ -435,6 +437,78 @@ class TestSampleTimes:
         assert len(result.answers) == 2 and result.retries is None
         assert "boom" in result.retries_error
 
+    def test_retry_when_defaults_to_the_end_and_is_checked(self, harness, tmp_path):
+        workload = _workload(harness, tmp_path, "gpt-oss-120b", mode="accuracy")
+        assert workload.retry_when == "end" and "--answers-log" not in workload.build_command()
+        with pytest.raises(ValueError, match="retry_when must be one of end, first_pass"):
+            _workload(harness, tmp_path, retry_when="sometimes")
+
+    @pytest.mark.parametrize(
+        "options", [{"max_retries": 0}, {"mode": "performance"}, {"benchmark": "deepseek-r1"}], ids=str
+    )
+    def test_first_pass_retries_need_graded_answers_and_a_limit(self, harness, tmp_path, options):
+        options = {"benchmark": "gpt-oss-120b", "mode": "accuracy", **options}
+        workload = _workload(harness, tmp_path, retry_when="first_pass", **options)
+        assert "--answers-log" not in workload.build_command()
+
+    def _run_first_pass(self, workload, first_pass, retries):
+        def run(argv, *, cancel_event, **_):
+            return (retries if "--follow" in argv else first_pass)(argv, cancel_event)
+
+        with (
+            patch.object(workload, "_evaluate", return_value=({"exact_match": 0.0}, "")),
+            patch.object(mlperf_workload, "run_cancellable_command", side_effect=run),
+            patch("production_test_framework.workload.command_workload.run_cancellable_command", side_effect=run),
+        ):
+            return workload._run_command_sync()
+
+    def test_first_pass_retries_run_beside_loadgen(self, harness, tmp_path):
+        workload = _workload(harness, tmp_path, "gpt-oss-120b", mode="accuracy", retry_when="first_pass")
+        self._graded_run(workload)
+        retrying = threading.Event()
+        logs = {}
+
+        def first_pass(argv, _):
+            assert retrying.wait(10), "the retries start before LoadGen's run is over"
+            logs["written"] = argv[argv.index("--answers-log") + 1]
+            return CommandResult(0, "", "")
+
+        def retries(argv, _):
+            logs["followed"] = argv[argv.index("--follow") + 1]
+            retrying.set()
+            columns = ["sample", "question", "issued", "finished", "tokens", "correct", "failed"]
+            content = {"started": 1.0, "ended": 2.0, "out_of_time": False, "regraded": {"0": True}}
+            tries = [[1, 1, 100.0, 104.0, 30, True, False]]
+            (workload.run_dir / "retries.json").write_text(json.dumps({**content, "columns": columns, "tries": tries}))
+            return CommandResult(0, "", "")
+
+        result = self._run_first_pass(workload, first_pass, retries)
+        assert logs["written"] == logs["followed"]
+        assert result.retries.in_first_pass
+        assert [(a.sample, a.correct, a.retry) for a in result.answers] == [
+            (0, True, False),
+            (1, False, False),
+            (1, True, True),
+        ]
+
+    def test_a_failed_first_pass_ends_its_retries(self, harness, tmp_path):
+        workload = _workload(harness, tmp_path, "gpt-oss-120b", mode="accuracy", retry_when="first_pass")
+
+        def retries(_, cancel_event):
+            assert cancel_event.wait(10), "cancelled when LoadGen's run fails"
+            return CommandResult(-1, "", "cancelled")
+
+        with pytest.raises(RuntimeError, match="LoadGen crashed"):
+            self._run_first_pass(workload, lambda *_: CommandResult(1, "", "LoadGen crashed"), retries)
+
+    def test_failed_first_pass_retries_keep_the_result(self, harness, tmp_path):
+        workload = _workload(harness, tmp_path, "gpt-oss-120b", mode="accuracy", retry_when="first_pass")
+        self._graded_run(workload)
+        result = self._run_first_pass(
+            workload, lambda *_: CommandResult(0, "", ""), lambda *_: CommandResult(1, "", "boom")
+        )
+        assert len(result.answers) == 2 and "boom" in result.retries_error
+
     def test_no_retries_when_the_limit_is_0_or_time_is_up(self, harness, tmp_path):
         workload = _workload(harness, tmp_path / "a", "gpt-oss-120b", "Qwen/Qwen3-8B", "accuracy", max_retries=0)
         self._graded_run(workload)
@@ -572,6 +646,26 @@ class TestReportMlperf:
         assert "raise timeout" in html and "asking questions again: 2" in html
         assert "last boxed letter" in html
 
+    def test_first_pass_retries_leave_no_gap_and_say_what_they_change(self, report, harness, tmp_path):
+        timeline = [GpuSample(s, (GpuReading(0, 360.0),)) for s in (0.0, 10.0, 20.0, 30.0)]
+        retries = Retries(1001.0, 1020.0, False, 0, (), {0: True}, in_first_pass=True)
+        result = MlperfResult(tmp_path, "accuracy", {}, "", {"requests": 1}, inference_ended=1010.0, retries=retries)
+        workload = _workload(harness, tmp_path, "gpt-oss-120b", mode="accuracy", retry_when="first_pass")
+        report.start_test("t.py::a")
+        report_mlperf.report_mlperf_configuration(report, workload, [])
+        report_mlperf.report_mlperf_result(
+            report,
+            workload,
+            WorkloadResult(0.0, 60.0, result, WorkloadStatus.COMPLETED),
+            PowerSummary(timeline=timeline, started=1000.0),
+            False,
+        )
+        html = _rendered(report)
+        assert "<td>sampling window</td><td class='num'>20.0</td>" in html
+        assert escape(report_mlperf.FIRST_PASS_NOTE) in html and escape(report_mlperf.GRADING_NOTE) not in html
+        assert "last boxed letter" not in html
+        assert "during LoadGen" in html
+
     def test_an_accuracy_run_shows_sut_timing_and_marks_what_was_not_timed(self, report, workload, tmp_path):
         times = {
             0: SampleTime(0, 0.0, 0.0, None, 40.0, 100, False),
@@ -684,6 +778,36 @@ class TestRetry:
         assert len(asked) == 3
         assert tries == [(7, False, False), (8, False, True), (7, False, False)]
 
+    def test_follows_a_run_retrying_a_question_once_all_its_repeats_are_wrong(self, retry, tmp_path):
+        log = tmp_path / "answers.jsonl"
+        retry.FOLLOW_INTERVAL = 0.001
+        grades, retried = {}, []
+
+        async def correct(sample, tokens):
+            return tokens == [1]
+
+        async def again(question, samples):
+            retried.append((question, samples))
+
+        async def write():
+            await asyncio.sleep(0.01)
+            with log.open("w") as out:
+                for sample, tokens in ((0, [0]), (3, [1]), (2, []), (1, [0]), (4, [0])):
+                    line = json.dumps({"sample": sample, "tokens": tokens}) + "\n"
+                    for part in (line[:9], line[9:]):
+                        out.write(part)
+                        out.flush()
+                        await asyncio.sleep(0.005)
+                    if sample == 1:
+                        assert retried == [(7, [0, 1])], "before the run is over"
+
+        async def run():
+            await asyncio.gather(retry.follow(log, [7, 7, 8, 8, 9], correct, again, grades), write())
+
+        asyncio.run(asyncio.wait_for(run(), 20))
+        assert grades == {0: False, 1: False, 2: False, 3: True, 4: False}
+        assert retried == [(7, [0, 1]), (9, [4])]
+
 
 class TestSutChatMessages:
     def test_every_benchmark_has_chat_messages(self, sut):
@@ -742,7 +866,7 @@ def _streamed(*token_ids):
 
 class TestSutQueries:
     @staticmethod
-    def _query(sut, response, scenario="Offline"):
+    def _query(sut, response, scenario="Offline", answers_log=None):
         args = argparse.Namespace(
             chat_messages=None,
             api_server="http://localhost:8080",
@@ -756,6 +880,7 @@ class TestSutQueries:
         openai_sut.loop.close()
         openai_sut.session = MagicMock()
         openai_sut.session.post.return_value = response
+        openai_sut.answers_log = answers_log
         calls = []
 
         async def run():
@@ -804,6 +929,15 @@ class TestSutQueries:
         [(index, issued, sent, first_token, finished, tokens, failed)] = openai_sut.sample_times
         assert (index, issued, first_token, tokens, failed) == (0, 1.5, None, 3, False)
         assert sent <= finished
+
+    def test_writes_each_answer_as_it_finishes_a_failed_one_empty(self, sut):
+        log = io.StringIO()
+        self._query(sut, _Response(body={"choices": [{"token_ids": [4, 5, 6]}]}), answers_log=log)
+        self._query(sut, _Response(status=500), answers_log=log)
+        assert [json.loads(line) for line in log.getvalue().splitlines()] == [
+            {"sample": 0, "tokens": [4, 5, 6]},
+            {"sample": 0, "tokens": []},
+        ]
 
     def test_streaming_records_the_first_token_time(self, sut):
         openai_sut, _ = self._query(sut, _Response(lines=_streamed(4, 5, 6)), scenario="Server")

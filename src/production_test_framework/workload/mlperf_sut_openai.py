@@ -18,6 +18,9 @@ issued it, when it was sent, its first token (streamed scenarios only) and when 
 
 An accuracy dataset can ask a question several times. Where it has the prompts' text, the question of
 each sample, as a number the repeats share, goes to sample_questions.json.
+
+With --answers-log, each sample's token ids go to that file as it finishes, one JSON object a line, for
+mlperf_retry_openai.py to grade while the run goes on.
 """
 
 import argparse
@@ -29,6 +32,7 @@ import threading
 import time
 from collections.abc import Iterable
 from pathlib import Path
+from typing import IO
 
 import aiohttp
 import mlperf_loadgen as lg
@@ -102,6 +106,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--request-timeout", type=float, default=3600.0, help="seconds per request, queueing in the server included"
     )
+    parser.add_argument("--answers-log", help="write each answer here as it finishes, one JSON object a line")
     return parser.parse_args()
 
 
@@ -130,6 +135,7 @@ class OpenAiSut:
         self.max_concurrency = args.max_concurrency
         self.stats = {"requests": 0, "errors": 0, "output_tokens": 0, "error_messages": []}
         self.sample_times: list[list] = []
+        self.answers_log: IO[str] | None = None
         self.started = time.monotonic()
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self.loop.run_forever, name="sut-loop", daemon=True)
@@ -207,6 +213,9 @@ class OpenAiSut:
             respond(lg.FirstTokenComplete, sample_id, tokens[:1])
         self.stats["output_tokens"] += len(tokens)
         self.sample_times.append([index, issued, sent, first_token, self._now(), len(tokens), failed])
+        if self.answers_log is not None:
+            self.answers_log.write(json.dumps({"sample": index, "tokens": tokens}) + "\n")
+            self.answers_log.flush()
         respond(lg.QuerySamplesComplete, sample_id, tokens, n_tokens=len(tokens))
 
 
@@ -278,6 +287,8 @@ def main() -> None:
 
     sut = OpenAiSut(args, prompts)
     sut.stats["samples"] = total
+    if args.answers_log:
+        sut.answers_log = open(args.answers_log, "w", encoding="utf-8")  # noqa: SIM115 -- open for the whole run
     sut.start()
     qsl = lg.ConstructQSL(total, total, lambda _: None, lambda _: None)
     lg_sut = lg.ConstructSUT(sut.issue_queries, sut.flush_queries)

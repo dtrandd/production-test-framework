@@ -308,9 +308,9 @@ CAPTION = (
     "Per correct answer: every output token, second of the run and watt-hour a group used, wrong "
     "answers' included, divided by its correct answers. Answers are batched, so a group's share of the "
     "run's time and energy is its share of the output tokens; the run's time and energy cover the power "
-    "sampling window, from the workload's start to the end of inference, grading left out. Time to a correct answer "
-    "is each correct answer's own, from LoadGen issuing its question to the answer, queueing behind "
-    "other questions included."
+    "sampling window, from the workload's start to the end of inference, grading outside it left out. "
+    "Time to a correct answer is each correct answer's own, from LoadGen issuing its question to the answer, "
+    "queueing behind other questions included."
 )
 
 PRODUCTIVITY_CAPTION = (

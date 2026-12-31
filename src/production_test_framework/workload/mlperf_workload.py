@@ -20,8 +20,10 @@ import json
 import re
 import statistics
 import subprocess
+import threading
 import time
 from collections.abc import Iterable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, ClassVar
@@ -343,6 +345,11 @@ SUT_STATS = "sut_stats.json"
 SAMPLE_TIMES = "sample_times.json"
 SAMPLE_QUESTIONS = "sample_questions.json"
 RETRIES = "retries.json"
+ANSWERS_LOG = "answers.jsonl"
+
+#: When an accuracy run asks unsolved questions again: once LoadGen's run is graded, or during that run.
+RETRY_WHEN = ("end", "first_pass")
+DEFAULT_RETRY_WHEN = "end"
 
 #: Seconds of the run's timeout kept for ending the retries and writing the result.
 RETRY_MARGIN = 60.0
@@ -519,7 +526,8 @@ class Retries:
     """
     The questions asked again after an accuracy run: when that *started* and *ended*, on
     :func:`time.monotonic`'s clock, whether the run's timeout ended it, the requests that failed, each
-    retry's answer, and the accuracy run's answers graded again, by dataset index.
+    retry's answer, and the accuracy run's answers graded again, by dataset index. *in_first_pass* is
+    whether they were asked while the accuracy run went on.
     """
 
     started: float
@@ -528,6 +536,7 @@ class Retries:
     failed: int
     answers: tuple[Answer, ...]
     regraded: Mapping[int, bool]
+    in_first_pass: bool = False
 
 
 def read_retries(path: Path, groups: Mapping[int, str]) -> Retries:
@@ -642,7 +651,8 @@ class MlperfWorkload(HarnessWorkload):
     over the mlperf.conf LoadGen has built in. *min_correct_pct* is the percentage of the questions
     an accuracy run's productivity per watt counts that must be answered correctly. Where the
     evaluation grades each answer, a question none of its repeats answers is asked again until an answer
-    is correct, up to *max_retries* times after its first try, repeats included, or the run's *timeout*.
+    is correct, up to *max_retries* times after its first try, repeats included, or the run's *timeout*:
+    after LoadGen's run when *retry_when* is ``end``, during it when ``first_pass``.
     """
 
     workload_name = "MLPerf"
@@ -663,10 +673,16 @@ class MlperfWorkload(HarnessWorkload):
         timeout: float = 7200.0,
         min_correct_pct: float = DEFAULT_MIN_CORRECT_PCT,
         max_retries: int = DEFAULT_MAX_RETRIES,
+        retry_when: str = DEFAULT_RETRY_WHEN,
     ):
         super().__init__(harness=harness, run_dir=run_dir, timeout=timeout)
         self._min_correct_pct = check_min_correct_pct(min_correct_pct)
         self._max_retries = check_max_retries(max_retries)
+        if retry_when not in RETRY_WHEN:
+            raise ValueError(f"retry_when must be one of {', '.join(RETRY_WHEN)}, not {retry_when!r}")
+        self._retry_when = retry_when
+        self._first_pass_retries: Future[CommandResult] | None = None
+        self._retry_cancel = threading.Event()
         self._benchmark = benchmark
         self._api_server = api_server
         self._model = model
@@ -713,6 +729,18 @@ class MlperfWorkload(HarnessWorkload):
         return self._max_retries
 
     @property
+    def retry_when(self) -> str:
+        return self._retry_when
+
+    @property
+    def _retries_in_first_pass(self) -> bool:
+        return (
+            self._retry_when == "first_pass"
+            and self._mode == "accuracy"
+            and bool(self._benchmark.graded_answers and self._max_retries)
+        )
+
+    @property
     def sut_options(self) -> dict[str, Any]:
         return dict(self._sut_options)
 
@@ -741,6 +769,7 @@ class MlperfWorkload(HarnessWorkload):
             "--lg-model-name", self._benchmark.loadgen_name,
             "--user-conf", str(user_conf),
             "--output-log-dir", str(self._run_dir),
+            *(["--answers-log", str(self._run_dir / ANSWERS_LOG)] if self._retries_in_first_pass else []),
             *benchmark_option_argv({"request_timeout": self._timeout, **self._sut_options}),
         ])  # fmt: skip
 
@@ -748,6 +777,30 @@ class MlperfWorkload(HarnessWorkload):
         if self.official:
             return ["--token-column", self._benchmark.token_column]
         return ["--chat-messages", self._benchmark.name]
+
+    def _run_command_sync(self) -> MlperfResult:
+        if not self._retries_in_first_pass:
+            return super()._run_command_sync()
+        self._run_dir.mkdir(parents=True, exist_ok=True)
+        answers_log = self._run_dir / ANSWERS_LOG
+        answers_log.unlink(missing_ok=True)
+        self._retry_cancel.clear()
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="mlperf-retries") as pool:
+            self._first_pass_retries = pool.submit(
+                self._run_retries,
+                self._timeout - RETRY_MARGIN,
+                self._retry_cancel,
+                "--follow",
+                str(answers_log.resolve()),
+            )
+            try:
+                return super()._run_command_sync()
+            finally:
+                self._retry_cancel.set()
+
+    def stop(self) -> None:
+        self._retry_cancel.set()
+        super().stop()
 
     def parse_output(self, result: CommandResult) -> MlperfResult:
         inference_ended = time.monotonic()
@@ -785,11 +838,31 @@ class MlperfWorkload(HarnessWorkload):
         return outcome
 
     def _retry(self, outcome: MlperfResult) -> None:
-        """Ask the questions *outcome* has no correct answer to again, adding the answers to it."""
-        time_limit = self._timeout - (time.time() - self._start_time) - RETRY_MARGIN
-        if time_limit <= 0:
-            outcome.retries_error = "the run's timeout left no time for them"
+        """Ask the questions *outcome* has no correct answer to again, or wait for that, adding the answers to it."""
+        if self._first_pass_retries is not None:
+            done = self._first_pass_retries.result()
+        else:
+            time_limit = self._timeout - (time.time() - self._start_time) - RETRY_MARGIN
+            if time_limit <= 0:
+                outcome.retries_error = "the run's timeout left no time for them"
+                return
+            done = self._run_retries(time_limit, self._cancel_event)
+        if not done.success:
+            outcome.retries_error = f"{RETRY_SCRIPT.name} failed (exit status {done.returncode}):\n{tail(done.stderr)}"
             return
+        try:
+            retries = read_retries(self._run_dir / RETRIES, {answer.sample: answer.group for answer in outcome.answers})
+        except ValueError as exc:
+            outcome.retries_error = str(exc)
+            return
+        outcome.retries = replace(retries, in_first_pass=self._first_pass_retries is not None)
+        outcome.answers = [
+            *(replace(a, correct=retries.regraded.get(a.sample, a.correct)) for a in outcome.answers),
+            *retries.answers,
+        ]
+
+    def _run_retries(self, time_limit: float, cancel_event: threading.Event, *extra: str) -> CommandResult:
+        """Run mlperf_retry_openai.py for up to *time_limit* seconds, its output in retries.log."""
         options = {
             key: value for key, value in self._sut_options.items() if key in ("max_concurrency", "request_timeout")
         }
@@ -805,28 +878,17 @@ class MlperfWorkload(HarnessWorkload):
             "--max-retries", str(self._max_retries),
             "--time-limit", f"{time_limit:.0f}",
             *([] if self.official else ["--boxed-choices"]),
+            *extra,
             *benchmark_option_argv({"request_timeout": self._timeout, **options}),
         ]  # fmt: skip
         done = run_cancellable_command(
             argv,
             timeout=time_limit + RETRY_MARGIN / 2,
-            cancel_event=self._cancel_event,
+            cancel_event=cancel_event,
             env=venv_environ(HF_HOME=str(self._harness.hf_home)),
         )
         (self._run_dir / "retries.log").write_text(done.stdout + done.stderr, encoding="utf-8")
-        if not done.success:
-            outcome.retries_error = f"{RETRY_SCRIPT.name} failed (exit status {done.returncode}):\n{tail(done.stderr)}"
-            return
-        try:
-            retries = read_retries(self._run_dir / RETRIES, {answer.sample: answer.group for answer in outcome.answers})
-        except ValueError as exc:
-            outcome.retries_error = str(exc)
-            return
-        outcome.retries = retries
-        outcome.answers = [
-            *(replace(a, correct=retries.regraded.get(a.sample, a.correct)) for a in outcome.answers),
-            *retries.answers,
-        ]
+        return done
 
     def _evaluate(self, count: int | None) -> tuple[dict[str, float], str]:
         """The reference evaluation's scores of the accuracy log, or ``(scores so far, reason)``."""
