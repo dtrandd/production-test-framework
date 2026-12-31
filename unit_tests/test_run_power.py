@@ -52,6 +52,13 @@ class TestUntil:
         assert RUN.until(5.0) is RUN
         assert replace(RUN, started=0.0).until(None).timeline == RUN.timeline
 
+    def test_without_cuts_a_gap_out_and_closes_it(self):
+        run = replace(RUN, timeline=[_sample(s, w) for s, w in ((0, 9.0), (10, 9.0), (50, 1.0), (90, 5.0), (100, 5.0))])
+        cut = replace(run, started=1000.0).without(1010.0, 1090.0)
+        assert [(s.seconds, s.gpus[0].power_w) for s in cut.timeline] == [(0, 9.0), (10, 9.0), (10.0, 5.0), (20.0, 5.0)]
+        assert (cut.samples, run_power(cut).gpu_joules) == (4, 90.0 + 50.0)
+        assert run.without(1010.0, 1090.0) is run
+
     def test_the_sampler_says_when_it_started(self):
         sampler = PowerSampler()
         with patch.object(sampler, "_run"):

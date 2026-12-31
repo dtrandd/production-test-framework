@@ -259,8 +259,22 @@ class PowerSummary:
         if self.started is None or ended is None:
             return self
         timeline = [sample for sample in self.timeline if self.started + sample.seconds <= ended]
-        if len(timeline) == len(self.timeline):
+        return self if len(timeline) == len(self.timeline) else self._of(timeline)
+
+    def without(self, start: float, end: float) -> PowerSummary:
+        """This summary with the samples between *start* and *end* cut out, on *started*'s clock, and the gap closed."""
+        if self.started is None or end <= start:
             return self
+        cut_start, gap = start - self.started, end - start
+        timeline = [
+            sample if sample.seconds <= cut_start else replace(sample, seconds=sample.seconds - gap)
+            for sample in self.timeline
+            if not cut_start < sample.seconds < cut_start + gap
+        ]
+        return self._of(timeline)
+
+    def _of(self, timeline: list[GpuSample]) -> PowerSummary:
+        """This summary over *timeline* alone."""
         wall = [sample.server_w for sample in timeline if sample.server_w is not None]
         return replace(
             self,

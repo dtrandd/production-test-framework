@@ -12,6 +12,7 @@ from ..agentx.power import PowerSummary
 from ..agentx.run_power import run_power
 from ..token_efficiency import (
     ALL_GROUPS,
+    DEFAULT_MAX_RETRIES,
     DEFAULT_MIN_CORRECT_PCT,
     JOULES_PER_WH,
     Answer,
@@ -98,6 +99,27 @@ def _tokens_per_watt_tip(joules: float | None, source: str, row: TokenEfficiency
     )
 
 
+#: Questions named in one hover text; browsers cut longer ones.
+MAX_NAMED_QUESTIONS = 40
+
+
+def _named(lines: list[str]) -> list[str]:
+    more = len(lines) - MAX_NAMED_QUESTIONS
+    return [*lines[:MAX_NAMED_QUESTIONS], f"and {more} more, in retries.json"] if more > 0 else lines
+
+
+def _correct_questions_tip(row: TokenEfficiency) -> str:
+    solved = [question for question in row.tries if question.correct]
+    retried = [f"{q.name}: {q.retries}/{row.max_retries} retries" for q in solved if q.retries]
+    first = f"{len(solved) - len(retried)} on the first try: 0/{row.max_retries} retries"
+    return "\n".join([f"of {_count(row.questions, 'question')}, answered correctly after:", first, *_named(retried)])
+
+
+def _aborted_questions_tip(row: TokenEfficiency) -> str:
+    aborted = [f"{q.name}: {q.retries}/{row.max_retries} retries" for q in row.tries if not q.correct]
+    return "\n".join(["not answered correctly after:", *_named(aborted)]) if aborted else "every question was answered"
+
+
 MEASURES: tuple[Measure, ...] = (
     Measure("answers", "", lambda row: row.answers, 1, "d"),
     Measure("correct answers", "", lambda row: row.correct, 1, "d"),
@@ -107,7 +129,10 @@ MEASURES: tuple[Measure, ...] = (
         lambda row: row.accuracy,
         100,
         ".1f",
-        lambda row: f"{_count(row.correct)} correct ÷ {_count(row.answers, 'answer')}",
+        lambda row: (
+            f"{_count(row.graded_correct)} correct ÷ {_count(row.graded, 'answer')}"
+            + (" of the MLPerf pass, retries left out" if row.retried_answers else "")
+        ),
     ),
     Measure(
         "output tokens / answer",
@@ -209,7 +234,23 @@ MEASURES: tuple[Measure, ...] = (
         lambda row: row.correct_questions,
         1,
         "d",
-        lambda row: f"of {_count(row.questions, 'question')}, those with at least one correct repeat",
+        _correct_questions_tip,
+    ),
+    Measure(
+        "questions aborted",
+        "",
+        lambda row: row.questions - row.correct_questions,
+        1,
+        "d",
+        _aborted_questions_tip,
+    ),
+    Measure(
+        "answers to questions asked again",
+        "",
+        lambda row: row.retried_answers,
+        1,
+        "d",
+        lambda row: f"of {_count(row.answers, 'answer')}, those given after the MLPerf pass",
     ),
     Measure(
         "questions counted as productive",
@@ -274,8 +315,9 @@ CAPTION = (
 
 PRODUCTIVITY_CAPTION = (
     "Productivity per watt is questions per hour per watt (questions per Wh), over all of the energy used, "
-    "wrong answers' included. A question asked several times is answered correctly when any of its repeats "
-    "is, and at least {pct:g}% of the questions counted are answered correctly (min_correct_pct). Correct "
+    "wrong answers' included. A question's MLPerf repeats, in order, are its first tries; one that none "
+    "of them answers is asked again until an answer is correct, and aborted after {retries} retries. At "
+    "least {pct:g}% of the questions counted are answered correctly (min_correct_pct). Correct "
     "answers' tokens per watt are their output tokens per second per watt (tokens per joule), whatever that "
     "percentage. Hover over a value to see how it was derived."
 )
@@ -286,11 +328,14 @@ NO_QUESTIONS_NOTE = (
 
 
 def run_efficiency(
-    answers: Sequence[Answer], power: PowerSummary | None, min_correct_pct: float = DEFAULT_MIN_CORRECT_PCT
+    answers: Sequence[Answer],
+    power: PowerSummary | None,
+    min_correct_pct: float = DEFAULT_MIN_CORRECT_PCT,
+    max_retries: int = DEFAULT_MAX_RETRIES,
 ) -> list[TokenEfficiency]:
     """*answers*' efficiency, with the time and energy *power* measured over its sampling window."""
     if power is None:
-        return token_efficiency(answers, min_correct_pct=min_correct_pct)
+        return token_efficiency(answers, min_correct_pct=min_correct_pct, max_retries=max_retries)
     total = run_power(power)
     return token_efficiency(
         answers,
@@ -298,6 +343,7 @@ def run_efficiency(
         gpu_joules=total.gpu_joules,
         server_joules=total.server_joules,
         min_correct_pct=min_correct_pct,
+        max_retries=max_retries,
     )
 
 
@@ -328,10 +374,14 @@ def question_sets_note(groups: Sequence[str]) -> str:
 
 
 def report_token_efficiency(
-    reporter, answers: Sequence[Answer], power: PowerSummary | None, min_correct_pct: float = DEFAULT_MIN_CORRECT_PCT
+    reporter,
+    answers: Sequence[Answer],
+    power: PowerSummary | None,
+    min_correct_pct: float = DEFAULT_MIN_CORRECT_PCT,
+    max_retries: int = DEFAULT_MAX_RETRIES,
 ) -> None:
     """A table of each group's token efficiency, and every answer's, when the run graded its answers."""
-    rows = run_efficiency(answers, power, min_correct_pct)
+    rows = run_efficiency(answers, power, min_correct_pct, max_retries)
     if not rows:
         return
     headers = ["measure", "unit", *(row.group for row in rows)]
@@ -345,6 +395,6 @@ def report_token_efficiency(
     if len(rows) > 1:
         reporter.note(question_sets_note([row.group for row in rows if row.group != ALL_GROUPS]))
     reporter.note(CAPTION)
-    reporter.note(PRODUCTIVITY_CAPTION.format(pct=min_correct_pct))
+    reporter.note(PRODUCTIVITY_CAPTION.format(pct=min_correct_pct, retries=max_retries))
     if any(answer.question is None for answer in answers):
         reporter.note(NO_QUESTIONS_NOTE)

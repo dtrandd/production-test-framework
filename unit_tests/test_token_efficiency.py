@@ -84,7 +84,9 @@ class TestTokenEfficiency:
         assert token_efficiency([]) == []
 
     def test_no_correct_answer_leaves_per_correct_empty(self):
-        row = TokenEfficiency("x", answers=2, correct=0, tokens=10, correct_tokens=0, seconds=5.0, gpu_joules=9.0)
+        row = TokenEfficiency(
+            "x", answers=2, correct=0, tokens=10, correct_tokens=0, seconds=5.0, gpu_joules=9.0, graded=2
+        )
         assert row.accuracy == 0
         assert (row.tokens_per_correct, row.seconds_per_correct, row.gpu_wh_per_correct) == (None, None, None)
         assert row.productive_per_gpu_wh == 0
@@ -262,7 +264,7 @@ class TestMinCorrectPct:
         reporter = MagicMock()
         report_token_efficiency(reporter, self.ANSWERS, None, 75)
         notes = [call.args[0] for call in reporter.note.call_args_list]
-        assert any("at least 75% of the questions counted" in note for note in notes)
+        assert any("At least 75% of the questions counted" in note for note in notes)
         assert NO_QUESTIONS_NOTE not in notes
         report_token_efficiency(reporter, ANSWERS, None)
         assert reporter.note.call_args.args[0] == NO_QUESTIONS_NOTE
@@ -281,3 +283,64 @@ class TestQuestionSetsNote:
         reporter = MagicMock()
         report_token_efficiency(reporter, [Answer(0, "aime25", True, 1)], None)
         assert not any("question sets" in call.args[0] for call in reporter.note.call_args_list)
+
+
+class TestRetries:
+    # Question 1 right at once, 2 on its second repeat, 3 on its second time asked again, 4 never
+    ANSWERS = [
+        Answer(0, "aime25", True, 10, question=1),
+        Answer(1, "aime25", True, 10, question=1),
+        Answer(2, "aime25", False, 10, question=2),
+        Answer(3, "aime25", True, 10, question=2),
+        Answer(4, "aime25", False, 10, question=3),
+        Answer(5, "aime25", False, 10, question=3),
+        Answer(6, "aime25", False, 10, question=4),
+        Answer(7, "aime25", False, 10, question=4),
+        Answer(5, "aime25", False, 10, question=3, retry=True),
+        Answer(4, "aime25", True, 10, question=3, retry=True),
+        *(Answer(6, "aime25", False, 10, question=4, retry=True) for _ in range(4)),
+    ]
+
+    def test_counts_the_tries_before_the_first_correct_one(self):
+        [total] = token_efficiency(self.ANSWERS, max_retries=5)
+        assert [(q.name, q.retries, q.correct) for q in total.tries] == [
+            ("aime25 #1", 0, True),
+            ("aime25 #2", 1, True),
+            ("aime25 #3", 3, True),
+            ("aime25 #4", 5, False),
+        ]
+        assert (total.correct_questions, total.counted_questions, total.retried_answers) == (3, 3, 6)
+
+    def test_an_answer_past_the_limit_does_not_count(self):
+        [total] = token_efficiency(self.ANSWERS, max_retries=2)
+        assert [(q.retries, q.correct) for q in total.tries] == [(0, True), (1, True), (2, False), (2, False)]
+        assert token_efficiency(self.ANSWERS, max_retries=0)[-1].correct_questions == 1
+
+    def test_accuracy_leaves_retries_out_and_energy_does_not(self):
+        [total] = token_efficiency(self.ANSWERS, gpu_joules=3600.0)
+        assert (total.accuracy, total.answers, total.tokens) == (3 / 8, 14, 140)
+        assert total.productive_per_gpu_wh == 3
+
+    def test_hover_lists_each_questions_retries(self):
+        rows = run_efficiency(self.ANSWERS, None, max_retries=5)
+        tips = {m.name: tip[-1] for m, tip in zip(MEASURES, token_efficiency_tips(rows), strict=True)}
+        assert tips["questions answered correctly"].splitlines() == [
+            "of 4 questions, answered correctly after:",
+            "1 on the first try: 0/5 retries",
+            "aime25 #2: 1/5 retries",
+            "aime25 #3: 3/5 retries",
+        ]
+        assert tips["questions aborted"].splitlines() == ["not answered correctly after:", "aime25 #4: 5/5 retries"]
+
+    def test_a_long_hover_is_cut_short(self):
+        answers = [Answer(2 * q + r, "a", r == 1, 1, question=q) for q in range(50) for r in (0, 1)]
+        tips = {
+            m.name: tip[-1]
+            for m, tip in zip(MEASURES, token_efficiency_tips(run_efficiency(answers, None)), strict=True)
+        }
+        assert tips["questions answered correctly"].endswith("and 10 more, in retries.json")
+
+    @pytest.mark.parametrize("limit", [-1, 2.5, "20", True, None])
+    def test_only_a_whole_number_is_a_limit(self, limit):
+        with pytest.raises(ValueError, match="max_retries"):
+            token_efficiency(self.ANSWERS, max_retries=limit)

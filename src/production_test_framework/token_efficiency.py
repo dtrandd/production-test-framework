@@ -10,9 +10,10 @@ answer's own time is known, from its question being issued to its answer, a grou
 median and 90th percentile of its correct answers' times.
 
 Productivity per watt is the questions answered correctly per hour per watt, which is questions per
-watt-hour, over all of the energy used. A question asked several times is answered correctly when any
-of its repeats is. Asking for less than 100% correct lets wrong questions make up the rest of the
-count. Correct answers' output tokens per second per watt are their tokens per joule.
+watt-hour, over all of the energy used. A question is answered correctly when one of its tries is,
+within the retries allowed: its repeats, in order, then the times it was asked again. Asking for less
+than 100% correct lets wrong questions make up the rest of the count. Correct answers' output tokens
+per second per watt are their tokens per joule.
 """
 
 import json
@@ -26,10 +27,13 @@ from .agentx.run_power import gpu_energy_joules
 
 __all__ = [
     "ALL_GROUPS",
+    "DEFAULT_MAX_RETRIES",
     "DEFAULT_MIN_CORRECT_PCT",
     "JOULES_PER_WH",
     "Answer",
+    "QuestionTries",
     "TokenEfficiency",
+    "check_max_retries",
     "check_min_correct_pct",
     "gpu_energy_joules",
     "read_graded_answers",
@@ -44,13 +48,17 @@ JOULES_PER_WH = 3600.0
 #: The percentage of the questions productivity counts that must be answered correctly.
 DEFAULT_MIN_CORRECT_PCT = 100.0
 
+#: The times a question may be asked again until it is answered correctly.
+DEFAULT_MAX_RETRIES = 20
+
 
 @dataclass(frozen=True)
 class Answer:
     """
     One graded answer: its sample, its group (e.g. the dataset), whether it was correct, its output
     tokens, the seconds from its question being issued to its answer, where known, and its question,
-    which its repeats share; an answer without one is its question's only one.
+    which its repeats share; an answer without one is its question's only one. *retry* marks an answer
+    to a question asked again after the graded run.
     """
 
     sample: int
@@ -59,14 +67,25 @@ class Answer:
     tokens: int
     seconds: float | None = None
     question: int | None = None
+    retry: bool = False
+
+
+@dataclass(frozen=True)
+class QuestionTries:
+    """How a question fared: its name, the retries it used and whether it was answered correctly."""
+
+    name: str
+    retries: int
+    correct: bool
 
 
 @dataclass(frozen=True)
 class TokenEfficiency:
     """
     One group's answers, with the time and energy apportioned to them; None where not measured.
-    *questions* counts its distinct questions, and *correct_questions* those any repeat answered
-    correctly; at least *min_correct_pct* of :attr:`counted_questions` are such.
+    *questions* counts its distinct questions, and *correct_questions* those answered correctly within
+    *max_retries*, *tries* holding each one's retries; *graded* and *graded_correct* count the answers
+    of the graded run alone. At least *min_correct_pct* of :attr:`counted_questions` are such.
     """
 
     group: str
@@ -83,10 +102,19 @@ class TokenEfficiency:
     questions: int = 0
     correct_questions: int = 0
     min_correct_pct: float = DEFAULT_MIN_CORRECT_PCT
+    max_retries: int = DEFAULT_MAX_RETRIES
+    tries: tuple[QuestionTries, ...] = ()
+    graded: int = 0
+    graded_correct: int = 0
 
     @property
     def accuracy(self) -> float | None:
-        return self.correct / self.answers if self.answers else None
+        """The share of the graded run's answers that are correct, retries left out."""
+        return self.graded_correct / self.graded if self.graded else None
+
+    @property
+    def retried_answers(self) -> int:
+        return self.answers - self.graded
 
     @property
     def tokens_per_answer(self) -> float | None:
@@ -182,6 +210,22 @@ def check_min_correct_pct(value: float) -> float:
     return float(value)
 
 
+def check_max_retries(value: int) -> int:
+    """*value* when it is a whole number of retries, 0 or more; ValueError otherwise."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"max_retries must be a whole number, 0 or more, not {value!r}")
+    return value
+
+
+def _tries(name: str, answers: list[Answer], max_retries: int) -> QuestionTries:
+    """How the question *name* fared: *answers* in the order of its tries, the first one no retry."""
+    ordered = sorted(answers, key=lambda answer: (answer.retry, 0 if answer.retry else answer.sample))
+    first = next((number for number, answer in enumerate(ordered) if answer.correct), None)
+    if first is None or first > max_retries:
+        return QuestionTries(name, min(len(ordered) - 1, max_retries), False)
+    return QuestionTries(name, first, True)
+
+
 def _by_question(answers: Iterable[Answer]) -> list[list[Answer]]:
     """*answers* grouped into the repeats of each question."""
     questions: dict[tuple, list[Answer]] = {}
@@ -197,13 +241,15 @@ def token_efficiency(
     gpu_joules: float | None = None,
     server_joules: float | None = None,
     min_correct_pct: float = DEFAULT_MIN_CORRECT_PCT,
+    max_retries: int = DEFAULT_MAX_RETRIES,
 ) -> list[TokenEfficiency]:
     """
     Each group's efficiency, by group name, then every answer's as :data:`ALL_GROUPS`; [] without
     answers. At least *min_correct_pct* of the questions productivity counts are answered
-    correctly.
+    correctly, each within *max_retries* of its first try. Retries are in the order they are given.
     """
     min_correct_pct = check_min_correct_pct(min_correct_pct)
+    max_retries = check_max_retries(max_retries)
     answers = list(answers)
     gpu_watts = _per(gpu_joules, seconds)
     server_watts = _per(server_joules, seconds)
@@ -215,7 +261,12 @@ def token_efficiency(
 
     def summary(group: str, members: list[Answer]) -> TokenEfficiency:
         tokens = sum(answer.tokens for answer in members)
-        questions = _by_question(members)
+        graded = [answer for answer in members if not answer.retry]
+        tries = [
+            _tries(f"{name} #{number}", question, max_retries)
+            for name in sorted({answer.group for answer in members})
+            for number, question in enumerate(_by_question([a for a in members if a.group == name]), 1)
+        ]
         return TokenEfficiency(
             group=group,
             answers=len(members),
@@ -228,9 +279,13 @@ def token_efficiency(
             correct_answer_seconds=tuple(a.seconds for a in members if a.correct and a.seconds is not None),
             gpu_watts=gpu_watts,
             server_watts=server_watts,
-            questions=len(questions),
-            correct_questions=sum(any(answer.correct for answer in question) for question in questions),
+            questions=len(tries),
+            correct_questions=sum(question.correct for question in tries),
             min_correct_pct=min_correct_pct,
+            max_retries=max_retries,
+            tries=tuple(tries),
+            graded=len(graded),
+            graded_correct=sum(answer.correct for answer in graded),
         )
 
     if not answers:

@@ -53,7 +53,36 @@ SUT_TIMING_NOTE = (
 )
 
 
-GRADING_NOTE = "Power and energy stop when LoadGen is done: grading the answers is left out."
+GRADING_NOTE = (
+    "Power and energy cover LoadGen's run and the questions asked again after it. Grading LoadGen's answers, "
+    "in between or at the end, is left out."
+)
+
+REGRADED_NOTE = (
+    "The reference's grader reads multiple choice answers as the reference model writes them. This model's are "
+    "graded on their last boxed letter instead, so accuracy below may differ from the MLPerf score."
+)
+
+
+def _inference_power(power: PowerSummary, result: MlperfResult) -> PowerSummary:
+    """*power* while the model was answering: LoadGen's run, then the questions asked again."""
+    if result.inference_ended is None or result.retries is None:
+        return power.until(result.inference_ended)
+    return power.until(result.retries.ended).without(result.inference_ended, result.retries.started)
+
+
+def _report_retries(reporter, result: MlperfResult) -> None:
+    """What the reader of the token efficiency table needs to know about the questions asked again."""
+    if result.retries_error:
+        reporter.output(result.retries_error, title="Questions could not be asked again")
+    if result.retries is None:
+        return
+    if result.retries.out_of_time:
+        reporter.note("The run's timeout ended the retries: raise timeout for aborted questions to use all of theirs.")
+    if result.retries.failed:
+        reporter.note(f"Requests that failed while asking questions again: {result.retries.failed}")
+    if result.retries.regraded:
+        reporter.note(REGRADED_NOTE)
 
 
 def _cell(value: Any, unit: str = "") -> str:
@@ -98,7 +127,8 @@ def report_mlperf_configuration(reporter, workload: MlperfWorkload, extra_rows: 
                     [
                         "productivity counts",
                         f"questions, at least {workload.min_correct_pct:g}% of them answered correctly",
-                    ]
+                    ],
+                    ["retries", f"up to {workload.max_retries} a question, its repeats included"],
                 ]
                 if workload.mode == "accuracy" and benchmark.graded_answers
                 else []
@@ -163,11 +193,12 @@ def report_mlperf_result(
             reporter.note(f"MLPerf artifacts: {display_path(mlperf.run_dir)}")
             _report_tables(reporter, workload, mlperf, check_accuracy)
             if power:
-                power = power.until(mlperf.inference_ended)
+                power = _inference_power(power, mlperf)
             report_power(reporter, power)
             if power and mlperf.mode == "accuracy":
                 reporter.note(GRADING_NOTE)
-            report_token_efficiency(reporter, mlperf.answers, power, workload.min_correct_pct)
+            _report_retries(reporter, mlperf)
+            report_token_efficiency(reporter, mlperf.answers, power, workload.min_correct_pct, workload.max_retries)
             reporter.output(mlperf.summary, title="LoadGen summary (mlperf_log_summary.txt)")
         case str() as text:
             reporter.output(text, title=f"Workload output -- MLPerf ({result.status.value})")

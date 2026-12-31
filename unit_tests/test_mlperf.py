@@ -2,12 +2,15 @@
 # Copyright (c) 2026 Delos Data, Inc.
 
 import argparse
+import array
 import asyncio
 import hashlib
 import importlib
 import json
 import subprocess
 import sys
+import time
+from html import escape
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -19,6 +22,7 @@ from production_test_framework.reporting.formatting import ReportFormat
 from production_test_framework.reporting.report import Reporter
 from production_test_framework.ssh import CommandResult
 from production_test_framework.token_efficiency import Answer
+from production_test_framework.workload import mlperf_workload
 from production_test_framework.workload.harness import HarnessInstallError
 from production_test_framework.workload.mlperf_workload import (
     BENCHMARKS,
@@ -28,6 +32,7 @@ from production_test_framework.workload.mlperf_workload import (
     MlperfInstallError,
     MlperfResult,
     MlperfWorkload,
+    Retries,
     SampleTime,
     parse_detail_log,
     parse_scores,
@@ -376,6 +381,71 @@ class TestSampleTimes:
         with pytest.raises(ValueError, match="min_correct_pct"):
             _workload(harness, tmp_path, min_correct_pct=0)
 
+    def _graded_run(self, workload):
+        workload.run_dir.mkdir(parents=True)
+        _write_detail(workload.run_dir / "mlperf_log_detail.txt", {})
+        (workload.run_dir / "sut_stats.json").write_text(json.dumps(SUT_STATS))
+        details = [
+            {"qsl_idx": index, "dataset": "gpqa_diamond", "is_correct": False, "token_count": 10} for index in (0, 1)
+        ]
+        (workload.run_dir / "accuracy.json").write_text(json.dumps({"detailed_results": details}))
+        (workload.run_dir / "sample_questions.json").write_text("[0, 1]")
+        workload._start_time = time.time()
+
+    def _parse(self, workload, run):
+        with (
+            patch.object(workload, "_evaluate", return_value=({"exact_match": 0.0}, "")),
+            patch.object(mlperf_workload, "run_cancellable_command", side_effect=run) as command,
+        ):
+            return workload.parse_output(CommandResult(0, "", "")), command
+
+    def test_unsolved_questions_are_asked_again(self, harness, tmp_path):
+        workload = _workload(harness, tmp_path, "gpt-oss-120b", "Qwen/Qwen3-8B", "accuracy", max_retries=7)
+        self._graded_run(workload)
+
+        def run(argv, **_):
+            row = [1, 1, 100.0, 104.0, 30, True, False]
+            columns = ["sample", "question", "issued", "finished", "tokens", "correct", "failed"]
+            content = {"started": 90.0, "ended": 110.0, "out_of_time": False, "regraded": {"0": True}}
+            (workload.run_dir / "retries.json").write_text(json.dumps({**content, "columns": columns, "tries": [row]}))
+            return CommandResult(0, "", "")
+
+        result, command = self._parse(workload, run)
+        argv = command.call_args.args[0]
+        assert argv[argv.index("--max-retries") + 1] == "7"
+        assert "--boxed-choices" in argv and "--chat-messages" in argv
+        assert 7000 < command.call_args.kwargs["timeout"] < 7200
+        assert result.answers == [
+            Answer(0, "gpqa_diamond", True, 10, question=0),
+            Answer(1, "gpqa_diamond", False, 10, question=1),
+            Answer(1, "gpqa_diamond", True, 30, 4.0, question=1, retry=True),
+        ]
+        assert (result.retries.started, result.retries.ended, result.retries_error) == (90.0, 110.0, "")
+
+    def test_the_reference_model_keeps_the_references_grades(self, harness, tmp_path):
+        workload = _workload(harness, tmp_path, "gpt-oss-120b", mode="accuracy")
+        self._graded_run(workload)
+        _, command = self._parse(workload, lambda *_, **__: CommandResult(1, "", "boom"))
+        assert "--boxed-choices" not in command.call_args.args[0]
+
+    def test_failed_retries_keep_the_answers_and_say_why(self, harness, tmp_path):
+        workload = _workload(harness, tmp_path, "gpt-oss-120b", "Qwen/Qwen3-8B", "accuracy")
+        self._graded_run(workload)
+        result, _ = self._parse(workload, lambda *_, **__: CommandResult(1, "", "boom"))
+        assert len(result.answers) == 2 and result.retries is None
+        assert "boom" in result.retries_error
+
+    def test_no_retries_when_the_limit_is_0_or_time_is_up(self, harness, tmp_path):
+        workload = _workload(harness, tmp_path / "a", "gpt-oss-120b", "Qwen/Qwen3-8B", "accuracy", max_retries=0)
+        self._graded_run(workload)
+        result, command = self._parse(workload, None)
+        assert not command.called and result.retries_error == ""
+        late = _workload(harness, tmp_path / "b", "gpt-oss-120b", "Qwen/Qwen3-8B", "accuracy")
+        self._graded_run(late)
+        late._start_time -= 7190
+        result, command = self._parse(late, None)
+        assert not command.called and "no time" in result.retries_error
+
     @pytest.mark.parametrize("content", ["not json", "3", '["a"]'])
     def test_unreadable_questions(self, tmp_path, content):
         path = tmp_path / "sample_questions.json"
@@ -481,8 +551,26 @@ class TestReportMlperf:
             False,
         )
         html = _rendered(report)
-        assert "total GPU energy of the run" in html and report_mlperf.GRADING_NOTE in html
+        assert "total GPU energy of the run" in html and escape(report_mlperf.GRADING_NOTE) in html
         assert ">10.0<" in html, "the window ends with inference"
+
+    def test_power_covers_the_retries_but_not_the_grading_before(self, report, workload, tmp_path):
+        watts = ((0.0, 360.0), (10.0, 360.0), (50.0, 7.0), (100.0, 360.0), (110.0, 360.0), (120.0, 7.0))
+        timeline = [GpuSample(s, (GpuReading(0, w),)) for s, w in watts]
+        retries = Retries(1100.0, 1110.0, True, 2, (), {0: True})
+        result = MlperfResult(tmp_path, "accuracy", {}, "", {"requests": 1}, inference_ended=1010.0, retries=retries)
+        report.start_test("t.py::a")
+        report_mlperf.report_mlperf_result(
+            report,
+            workload,
+            WorkloadResult(0.0, 60.0, result, WorkloadStatus.COMPLETED),
+            PowerSummary(timeline=timeline, started=1000.0),
+            False,
+        )
+        html = _rendered(report)
+        assert "<td>sampling window</td><td class='num'>20.0</td>" in html
+        assert "raise timeout" in html and "asking questions again: 2" in html
+        assert "last boxed letter" in html
 
     def test_an_accuracy_run_shows_sut_timing_and_marks_what_was_not_timed(self, report, workload, tmp_path):
         times = {
@@ -531,6 +619,70 @@ def sut():
         sys.modules.pop(name, None)
         yield importlib.import_module(name)
     sys.modules.pop(name, None)
+
+
+@pytest.fixture
+def retry(sut):
+    """mlperf_retry_openai, imported as the harness venv does, beside mlperf_sut_openai."""
+    name = "production_test_framework.workload.mlperf_retry_openai"
+    with patch.dict(sys.modules, {"mlperf_sut_openai": sut, "aiohttp": MagicMock()}):
+        sys.modules.pop(name, None)
+        yield importlib.import_module(name)
+    sys.modules.pop(name, None)
+
+
+class TestRetry:
+    def test_unsolved_questions_are_those_no_repeat_answers(self, retry):
+        grades = [(3, False), (0, False), (1, True), (2, False)]
+        answers = [{"qsl_idx": sample, "is_correct": correct} for sample, correct in grades]
+        assert retry.unsolved_questions(answers, [5, 5, 6, 6]) == {6: [2, 3]}
+
+    @pytest.mark.parametrize(
+        ("text", "choice"),
+        [
+            (r"so \boxed{B} ... \boxed{C}", "C"),
+            (r"\boxed{\text{A}}", "A"),
+            (r"\boxed{ (D) }", "D"),
+            (r"speed \boxed{0.14c}, option \boxed{B}, energy \boxed{5.96 m c^2}", "B"),
+            ("the answer is A", None),
+        ],
+    )
+    def test_boxed_choice_is_the_last_letter_boxed(self, retry, text, choice):
+        assert retry.boxed_choice(text) == choice
+
+    def test_regrades_only_boxed_multiple_choice_answers(self, retry):
+        def entry(sample, token):
+            return {"qsl_idx": sample, "data": array.array("i", [token]).tobytes().hex()}
+
+        texts = {1: r"\boxed{A}", 2: r"\boxed{B}", 3: "A"}
+        answers = [{"qsl_idx": i, "dataset": d} for i, d in enumerate(["gpqa_diamond"] * 3 + ["aime25"])]
+        log = [entry(0, 1), entry(1, 2), entry(2, 3), entry(3, 1)]
+        assert retry.regraded_choices(answers, log, ["A"] * 4, lambda ids: texts[ids[0]]) == {0: True, 1: False}
+
+    def _solve(self, retry, right_at, retries, fail_at=()):
+        asked, tries = [], []
+
+        async def ask(sample):
+            asked.append(sample)
+            if len(asked) in fail_at:
+                raise RuntimeError("HTTP 500")
+            return 10, str(len(asked))
+
+        async def correct(sample, text):
+            return int(text) == right_at
+
+        asyncio.run(retry.solve(4, [7, 8], retries, ask, correct, tries))
+        return asked, [(row[0], row[5], row[6]) for row in tries]
+
+    def test_asks_until_correct_taking_the_repeats_in_turn(self, retry):
+        asked, tries = self._solve(retry, right_at=3, retries=20)
+        assert asked == [7, 8, 7]
+        assert tries == [(7, False, False), (8, False, False), (7, True, False)]
+
+    def test_gives_up_after_its_retries_a_failed_request_being_one(self, retry):
+        asked, tries = self._solve(retry, right_at=0, retries=3, fail_at=(2,))
+        assert len(asked) == 3
+        assert tries == [(7, False, False), (8, False, True), (7, False, False)]
 
 
 class TestSutChatMessages:
