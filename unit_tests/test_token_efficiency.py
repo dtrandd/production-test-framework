@@ -266,3 +266,18 @@ class TestMinCorrectPct:
         assert NO_QUESTIONS_NOTE not in notes
         report_token_efficiency(reporter, ANSWERS, None)
         assert reporter.note.call_args.args[0] == NO_QUESTIONS_NOTE
+
+
+class TestQuestionSetsNote:
+    def test_follows_the_table_and_names_each_set(self):
+        reporter = MagicMock()
+        report_token_efficiency(reporter, [Answer(0, "aime25", True, 1), Answer(1, "other", True, 1)], None)
+        assert [call[0] for call in reporter.method_calls[:2]] == ["table", "note"]
+        note = reporter.note.call_args_list[0].args[0]
+        assert "question sets used in the test" in note
+        assert "aime25 (competition maths, graded on the final number); other." in note
+
+    def test_left_out_with_one_question_set(self):
+        reporter = MagicMock()
+        report_token_efficiency(reporter, [Answer(0, "aime25", True, 1)], None)
+        assert not any("question sets" in call.args[0] for call in reporter.note.call_args_list)

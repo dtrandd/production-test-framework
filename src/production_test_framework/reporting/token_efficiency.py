@@ -256,6 +256,13 @@ MEASURES: tuple[Measure, ...] = (
     ),
 )
 
+#: What each question set of the graded MLPerf tests asks, by the name its evaluation gives it.
+QUESTION_SETS = {
+    "aime25": "competition maths, graded on the final number",
+    "gpqa_diamond": "graduate-level science, graded on the option chosen",
+    "livecodebench_v6": "programming problems, graded by running the code",
+}
+
 CAPTION = (
     "Per correct answer: every output token, second of the run and watt-hour a group used, wrong "
     "answers' included, divided by its correct answers. Answers are batched, so a group's share of the "
@@ -311,6 +318,15 @@ def token_efficiency_tips(rows: Sequence[TokenEfficiency]) -> list[list[str]]:
     ]
 
 
+def question_sets_note(groups: Sequence[str]) -> str:
+    """What the table's columns are: *groups*, the test's question sets, then all of them together."""
+    sets = "; ".join(f"{group} ({QUESTION_SETS[group]})" if group in QUESTION_SETS else group for group in groups)
+    return (
+        f"The columns are the question sets used in the test, all answered by the same model: {sets}. "
+        f'"{ALL_GROUPS}" covers every question set together.'
+    )
+
+
 def report_token_efficiency(
     reporter, answers: Sequence[Answer], power: PowerSummary | None, min_correct_pct: float = DEFAULT_MIN_CORRECT_PCT
 ) -> None:
@@ -326,6 +342,8 @@ def report_token_efficiency(
         left={0, 1},
         tips=token_efficiency_tips(rows),
     )
+    if len(rows) > 1:
+        reporter.note(question_sets_note([row.group for row in rows if row.group != ALL_GROUPS]))
     reporter.note(CAPTION)
     reporter.note(PRODUCTIVITY_CAPTION.format(pct=min_correct_pct))
     if any(answer.question is None for answer in answers):
