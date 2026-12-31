@@ -90,6 +90,16 @@ def _answers_per_watt_tip(joules: float | None, source: str, row: TokenEfficienc
     return f"{counted} ÷ {joules / JOULES_PER_WH:,.1f} Wh {source} energy{_run_share(row)}"
 
 
+def _solved_per_watt_tip(joules: float | None, solved_joules: float | None, source: str, row: TokenEfficiency) -> str:
+    if not joules or solved_joules is None:
+        return ""
+    left_out = (joules - solved_joules) / JOULES_PER_WH
+    return (
+        f"{_count(row.correct_questions, 'question')} ÷ {solved_joules / JOULES_PER_WH:,.1f} Wh {source} energy, "
+        f"{left_out:,.1f} Wh of {_count(row.aborted_questions, 'aborted question')} left out by output tokens"
+    )
+
+
 def _tokens_per_watt_tip(joules: float | None, source: str, row: TokenEfficiency) -> str:
     if not joules:
         return ""
@@ -108,16 +118,27 @@ def _named(lines: list[str]) -> list[str]:
     return [*lines[:MAX_NAMED_QUESTIONS], f"and {more} more, in retries.json"] if more > 0 else lines
 
 
+def _questions_tip(row: TokenEfficiency) -> str:
+    asked = f"{_count(row.questions, 'question')} asked, {_count(row.questions - row.counted_questions)} left out"
+    kept = row.counted_questions - row.correct_questions
+    if not kept:
+        return f"{asked}: those aborted"
+    return f"{asked}; {_count(kept)} aborted kept, at least {row.min_correct_pct:g}% being answered correctly"
+
+
 def _correct_questions_tip(row: TokenEfficiency) -> str:
     solved = [question for question in row.tries if question.correct]
     retried = [f"{q.name}: {q.retries}/{row.max_retries} retries" for q in solved if q.retries]
     first = f"{len(solved) - len(retried)} on the first try: 0/{row.max_retries} retries"
-    return "\n".join([f"of {_count(row.questions, 'question')}, answered correctly after:", first, *_named(retried)])
+    return "\n".join(
+        [f"of {_count(row.questions, 'question')} asked, answered correctly after:", first, *_named(retried)]
+    )
 
 
 def _aborted_questions_tip(row: TokenEfficiency) -> str:
     aborted = [f"{q.name}: {q.retries}/{row.max_retries} retries" for q in row.tries if not q.correct]
-    return "\n".join(["not answered correctly after:", *_named(aborted)]) if aborted else "every question was answered"
+    heading = f"of {_count(row.questions, 'question')} asked, not answered correctly after:"
+    return "\n".join([heading, *_named(aborted)]) if aborted else "every question was answered"
 
 
 MEASURES: tuple[Measure, ...] = (
@@ -227,7 +248,7 @@ MEASURES: tuple[Measure, ...] = (
         ".0f",
         lambda row: _power_tip(row.server_joules, "server", row),
     ),
-    Measure("questions", "", lambda row: row.questions, 1, "d"),
+    Measure("questions", "", lambda row: row.counted_questions, 1, "d", _questions_tip),
     Measure(
         "questions answered correctly",
         "",
@@ -239,7 +260,7 @@ MEASURES: tuple[Measure, ...] = (
     Measure(
         "questions aborted",
         "",
-        lambda row: row.questions - row.correct_questions,
+        lambda row: row.aborted_questions,
         1,
         "d",
         _aborted_questions_tip,
@@ -253,23 +274,20 @@ MEASURES: tuple[Measure, ...] = (
         lambda row: f"of {_count(row.answers, 'answer')}, those given after the MLPerf pass",
     ),
     Measure(
-        "questions counted as productive",
-        "",
-        lambda row: row.counted_questions,
-        1,
-        "d",
-        lambda row: (
-            f"the most of {_count(row.questions, 'question')} with at least {row.min_correct_pct:g}% answered "
-            f"correctly, given {_count(row.correct_questions)} correct"
-        ),
-    ),
-    Measure(
         "productivity per watt, GPU",
         "questions/h/W",
         lambda row: row.productive_per_gpu_wh,
         1,
         ".3f",
         lambda row: _answers_per_watt_tip(row.gpu_joules, "GPU", row),
+    ),
+    Measure(
+        "productivity per watt, GPU, without aborted questions' energy",
+        "questions/h/W",
+        lambda row: row.solved_per_gpu_wh,
+        1,
+        ".3f",
+        lambda row: _solved_per_watt_tip(row.gpu_joules, row.solved_gpu_joules, "GPU", row),
     ),
     Measure(
         "correct answers' tokens per watt, GPU",
@@ -286,6 +304,14 @@ MEASURES: tuple[Measure, ...] = (
         1,
         ".3f",
         lambda row: _answers_per_watt_tip(row.server_joules, "server", row),
+    ),
+    Measure(
+        "productivity per watt, server, without aborted questions' energy",
+        "questions/h/W",
+        lambda row: row.solved_per_server_wh,
+        1,
+        ".3f",
+        lambda row: _solved_per_watt_tip(row.server_joules, row.solved_server_joules, "server", row),
     ),
     Measure(
         "correct answers' tokens per watt, server",
@@ -316,8 +342,10 @@ CAPTION = (
 PRODUCTIVITY_CAPTION = (
     "Productivity per watt is questions per hour per watt (questions per Wh), over all of the energy used, "
     "wrong answers' included. A question's MLPerf repeats, in order, are its first tries; one that none "
-    "of them answers is asked again until an answer is correct, and aborted after {retries} retries. At "
-    "least {pct:g}% of the questions counted are answered correctly (min_correct_pct). Correct "
+    "of them answers is asked again until an answer is correct, and aborted after {retries} retries. Aborted "
+    "questions are left out of the total number of questions, but the energy they used is not; the lines "
+    "without aborted questions' energy leave out its share by output tokens too. At least {pct:g}% of the "
+    "questions in the total are answered correctly (min_correct_pct). Correct "
     "answers' tokens per watt are their output tokens per second per watt (tokens per joule), whatever that "
     "percentage. Hover over a value to see how it was derived."
 )

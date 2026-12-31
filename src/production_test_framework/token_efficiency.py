@@ -11,8 +11,10 @@ median and 90th percentile of its correct answers' times.
 
 Productivity per watt is the questions answered correctly per hour per watt, which is questions per
 watt-hour, over all of the energy used. A question is answered correctly when one of its tries is,
-within the retries allowed: its repeats, in order, then the times it was asked again. Asking for less
-than 100% correct lets wrong questions make up the rest of the count. Correct answers' output tokens
+within the retries allowed: its repeats, in order, then the times it was asked again. One that none
+answers is aborted: it is left out of the total, but its energy is not, and a second figure leaves
+that out too. Asking for less than 100% correct lets aborted questions make up the rest of the
+total. Correct answers' output tokens
 per second per watt are their tokens per joule.
 """
 
@@ -49,7 +51,7 @@ JOULES_PER_WH = 3600.0
 DEFAULT_MIN_CORRECT_PCT = 100.0
 
 #: The times a question may be asked again until it is answered correctly.
-DEFAULT_MAX_RETRIES = 20
+DEFAULT_MAX_RETRIES = 10
 
 
 @dataclass(frozen=True)
@@ -83,9 +85,11 @@ class QuestionTries:
 class TokenEfficiency:
     """
     One group's answers, with the time and energy apportioned to them; None where not measured.
-    *questions* counts its distinct questions, and *correct_questions* those answered correctly within
-    *max_retries*, *tries* holding each one's retries; *graded* and *graded_correct* count the answers
-    of the graded run alone. At least *min_correct_pct* of :attr:`counted_questions` are such.
+    *questions* counts the distinct questions asked, and *correct_questions* those answered
+    correctly within *max_retries*, *tries* holding each one's retries; *graded* and
+    *graded_correct* count the answers of the graded run alone, and *aborted_tokens* the output
+    tokens of the questions aborted. At least *min_correct_pct* of :attr:`counted_questions` are
+    such.
     """
 
     group: str
@@ -106,6 +110,7 @@ class TokenEfficiency:
     tries: tuple[QuestionTries, ...] = ()
     graded: int = 0
     graded_correct: int = 0
+    aborted_tokens: int = 0
 
     @property
     def accuracy(self) -> float | None:
@@ -173,6 +178,10 @@ class TokenEfficiency:
         return statistics.quantiles(times, n=10, method="inclusive")[-1]
 
     @property
+    def aborted_questions(self) -> int:
+        return self.questions - self.correct_questions
+
+    @property
     def counted_questions(self) -> int:
         """The most questions of which at least *min_correct_pct* are answered correctly."""
         return min(self.questions, math.floor(round(100 * self.correct_questions / self.min_correct_pct, 6)))
@@ -187,6 +196,24 @@ class TokenEfficiency:
         return _per(self.counted_questions * JOULES_PER_WH, self.server_joules)
 
     @property
+    def solved_gpu_joules(self) -> float | None:
+        """The GPU energy without the aborted questions' share of it, by output tokens."""
+        return self._without_aborted(self.gpu_joules)
+
+    @property
+    def solved_server_joules(self) -> float | None:
+        return self._without_aborted(self.server_joules)
+
+    @property
+    def solved_per_gpu_wh(self) -> float | None:
+        """Questions answered correctly per watt-hour of :attr:`solved_gpu_joules`."""
+        return _per(self.correct_questions * JOULES_PER_WH, self.solved_gpu_joules)
+
+    @property
+    def solved_per_server_wh(self) -> float | None:
+        return _per(self.correct_questions * JOULES_PER_WH, self.solved_server_joules)
+
+    @property
     def correct_tokens_per_gpu_joule(self) -> float | None:
         """Correct answers' output tokens per joule of GPU energy: their tokens a second per watt."""
         return _per(self.correct_tokens, self.gpu_joules)
@@ -194,6 +221,11 @@ class TokenEfficiency:
     @property
     def correct_tokens_per_server_joule(self) -> float | None:
         return _per(self.correct_tokens, self.server_joules)
+
+    def _without_aborted(self, joules: float | None) -> float | None:
+        if joules is None or not self.tokens:
+            return joules
+        return joules * (self.tokens - self.aborted_tokens) / self.tokens
 
     def _per_correct(self, total: float | None, scale: float = 1.0) -> float | None:
         return total / scale / self.correct if total is not None and self.correct else None
@@ -262,11 +294,12 @@ def token_efficiency(
     def summary(group: str, members: list[Answer]) -> TokenEfficiency:
         tokens = sum(answer.tokens for answer in members)
         graded = [answer for answer in members if not answer.retry]
-        tries = [
-            _tries(f"{name} #{number}", question, max_retries)
+        asked = [
+            (_tries(f"{name} #{number}", question, max_retries), question)
             for name in sorted({answer.group for answer in members})
             for number, question in enumerate(_by_question([a for a in members if a.group == name]), 1)
         ]
+        tries = [question for question, _ in asked]
         return TokenEfficiency(
             group=group,
             answers=len(members),
@@ -286,6 +319,7 @@ def token_efficiency(
             tries=tuple(tries),
             graded=len(graded),
             graded_correct=sum(answer.correct for answer in graded),
+            aborted_tokens=sum(a.tokens for question, given in asked if not question.correct for a in given),
         )
 
     if not answers:

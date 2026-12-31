@@ -175,7 +175,7 @@ class TestTips:
 
     def test_every_derived_value_shown_has_a_tip(self):
         rows = run_efficiency(ANSWERS, self.POWER)
-        counted = {"answers", "correct answers", "questions"}
+        counted = {"answers", "correct answers"}
         for values, tips in zip(token_efficiency_rows(rows), token_efficiency_tips(rows), strict=True):
             for value, tip in zip(values[2:], tips[2:], strict=True):
                 assert bool(tip) == (value != "-" and values[0] not in counted), (values[0], value, tip)
@@ -264,7 +264,7 @@ class TestMinCorrectPct:
         reporter = MagicMock()
         report_token_efficiency(reporter, self.ANSWERS, None, 75)
         notes = [call.args[0] for call in reporter.note.call_args_list]
-        assert any("At least 75% of the questions counted" in note for note in notes)
+        assert any("At least 75% of the questions in the total" in note for note in notes)
         assert NO_QUESTIONS_NOTE not in notes
         report_token_efficiency(reporter, ANSWERS, None)
         assert reporter.note.call_args.args[0] == NO_QUESTIONS_NOTE
@@ -325,12 +325,49 @@ class TestRetries:
         rows = run_efficiency(self.ANSWERS, None, max_retries=5)
         tips = {m.name: tip[-1] for m, tip in zip(MEASURES, token_efficiency_tips(rows), strict=True)}
         assert tips["questions answered correctly"].splitlines() == [
-            "of 4 questions, answered correctly after:",
+            "of 4 questions asked, answered correctly after:",
             "1 on the first try: 0/5 retries",
             "aime25 #2: 1/5 retries",
             "aime25 #3: 3/5 retries",
         ]
-        assert tips["questions aborted"].splitlines() == ["not answered correctly after:", "aime25 #4: 5/5 retries"]
+        assert tips["questions aborted"].splitlines() == [
+            "of 4 questions asked, not answered correctly after:",
+            "aime25 #4: 5/5 retries",
+        ]
+
+    def test_aborted_questions_leave_the_total_but_their_energy_stays(self):
+        power = PowerSummary(timeline=[_sample(0.0, 140.0), _sample(3600.0, 140.0)], server_avg_w=280.0)
+        rows = run_efficiency(self.ANSWERS, power, max_retries=5)
+        shown = {row[0]: row[-1] for row in token_efficiency_rows(rows)}
+        tips = {m.name: tip[-1] for m, tip in zip(MEASURES, token_efficiency_tips(rows), strict=True)}
+        assert (shown["questions"], shown["questions answered correctly"], shown["questions aborted"]) == (
+            "3",
+            "3",
+            "1",
+        )
+        assert tips["questions"] == "4 questions asked, 1 left out: those aborted"
+        assert shown["productivity per watt, GPU"] == "0.021"
+        assert shown["productivity per watt, GPU, without aborted questions' energy"] == "0.037"
+        assert shown["productivity per watt, server, without aborted questions' energy"] == "0.019"
+        assert tips["productivity per watt, GPU, without aborted questions' energy"] == (
+            "3 questions ÷ 80.0 Wh GPU energy, 60.0 Wh of 1 aborted question left out by output tokens"
+        )
+
+    def test_a_lower_percentage_keeps_aborted_questions_in_the_total(self):
+        rows = run_efficiency(self.ANSWERS, None, min_correct_pct=75, max_retries=5)
+        assert {row[0]: row[-1] for row in token_efficiency_rows(rows)}["questions"] == "4"
+        tips = {m.name: tip[-1] for m, tip in zip(MEASURES, token_efficiency_tips(rows), strict=True)}
+        assert tips["questions"] == (
+            "4 questions asked, 0 left out; 1 aborted kept, at least 75% being answered correctly"
+        )
+
+    def test_only_aborted_questions_leave_no_energy_to_divide_by(self):
+        [total] = token_efficiency([Answer(0, "a", False, 10)], gpu_joules=100.0)
+        assert (total.productive_per_gpu_wh, total.solved_per_gpu_wh) == (0, None)
+
+    def test_nothing_aborted_gives_both_lines_the_same_value(self):
+        [total] = token_efficiency([Answer(0, "a", True, 10)], gpu_joules=100.0)
+        assert total.solved_per_gpu_wh == total.productive_per_gpu_wh
 
     def test_a_long_hover_is_cut_short(self):
         answers = [Answer(2 * q + r, "a", r == 1, 1, question=q) for q in range(50) for r in (0, 1)]
