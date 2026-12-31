@@ -259,12 +259,12 @@ def _tries(name: str, answers: list[Answer], max_retries: int) -> QuestionTries:
 
 
 def _by_question(answers: Iterable[Answer]) -> list[list[Answer]]:
-    """*answers* grouped into the repeats of each question."""
+    """*answers* grouped into the repeats of each question, in the order of the questions' numbers."""
     questions: dict[tuple, list[Answer]] = {}
     for number, answer in enumerate(answers):
         key = (answer.group, "answer", number) if answer.question is None else (answer.group, answer.question)
         questions.setdefault(key, []).append(answer)
-    return list(questions.values())
+    return sorted(questions.values(), key=lambda given: -1 if given[0].question is None else given[0].question)
 
 
 def token_efficiency(

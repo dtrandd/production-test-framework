@@ -311,6 +311,12 @@ class TestRetries:
         ]
         assert (total.correct_questions, total.counted_questions, total.retried_answers) == (3, 3, 6)
 
+    def test_a_question_keeps_its_name_whatever_order_answers_finish_in(self):
+        answers = [Answer(q, "a", q != 7, 1, question=q) for q in (9, 7, 3)]
+        for order in (answers, answers[::-1]):
+            [total] = token_efficiency(order)
+            assert [(q.name, q.correct) for q in total.tries] == [("a #1", True), ("a #2", False), ("a #3", True)]
+
     def test_an_answer_past_the_limit_does_not_count(self):
         [total] = token_efficiency(self.ANSWERS, max_retries=2)
         assert [(q.retries, q.correct) for q in total.tries] == [(0, True), (1, True), (2, False), (2, False)]
