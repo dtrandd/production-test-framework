@@ -56,7 +56,7 @@ a { color:var(--c3); }
 div.figure { border-top:2px solid var(--rule); margin-top:2.5rem; padding-top:.15rem; }
 div.figure > h4 { margin-top:.9rem; color:var(--fg); font-size:.85rem; }
 a.top { color:var(--muted); font-size:.8rem; text-decoration:none; }
-.charts { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,380px),1fr)); gap:1.1rem 1.5rem;
+.charts { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,380px),1fr)); gap:1.1rem 1.5rem;
   margin:.6rem 0 .2rem; }
 .chart { margin:0; min-width:0; }
 .chart svg { width:100%; height:auto; overflow:visible; display:block; }

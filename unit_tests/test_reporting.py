@@ -95,6 +95,10 @@ class TestTimelineLegendFilter:
         assert busy.count("class='cg'") == 10 and ">50</text>" in busy
         assert "class='cg'" not in power
 
+    def test_a_chart_on_its_own_is_as_wide_as_one_in_a_row(self):
+        css = resources.files("production_test_framework.reporting").joinpath("report.css").read_text()
+        assert ".charts { display:grid; grid-template-columns:repeat(auto-fill," in css
+
     def test_the_stylesheet_hides_each_filterable_class(self):
         css = resources.files("production_test_framework.reporting").joinpath("report.css").read_text()
         for css_class in FILTERABLE_LINES:
